@@ -8,11 +8,95 @@ use std::path::{Path, PathBuf};
 
 use crate::decks::{load_catalog, read_deck, DeckDefinition};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportConflictPolicy {
+    Skip,
+    Overwrite,
+    Incremental,
+}
+
+pub fn pack_deck_id(archive_path: &Path) -> Result<String> {
+    let file = File::open(archive_path).context("无法打开词组 ZIP")?;
+    ensure!(file.metadata()?.len() <= MAX_ARCHIVE, "ZIP 超过 128 MiB");
+    let mut archive = zip::ZipArchive::new(file).context("文件不是可读取的 ZIP")?;
+    ensure!(archive.len() <= MAX_ENTRIES, "ZIP 文件数超过 {MAX_ENTRIES}");
+    let mut deck = archive
+        .by_name("deck.json")
+        .context("ZIP 根目录必须包含 deck.json")?;
+    ensure!(deck.size() <= MAX_TEXT, "deck.json 超过 2 MiB");
+    let mut raw = String::new();
+    deck.read_to_string(&mut raw)?;
+    let value: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .context("deck.json 不是有效 JSON")?;
+    let id = value
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .context("deck.json 缺少有效 id")?;
+    Ok(id.to_owned())
+}
+
 const MAX_ENTRIES: usize = 4096;
 const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
 const MAX_TOTAL: u64 = 256 * 1024 * 1024;
 const MAX_ENTRY: u64 = 16 * 1024 * 1024;
 const MAX_TEXT: u64 = 2 * 1024 * 1024;
+
+fn merge_deck_json(existing: &DeckDefinition, incoming: &DeckDefinition) -> DeckDefinition {
+    let mut merged = incoming.clone();
+    let mut items = existing.items.clone();
+    for item in &incoming.items {
+        match items.iter_mut().find(|old| old.prompt == item.prompt) {
+            Some(old) => *old = item.clone(),
+            None => items.push(item.clone()),
+        }
+    }
+    merged.items = items;
+    merged
+}
+
+fn merge_pack_files(existing_root: &Path, incoming_root: &Path, destination: &Path) -> Result<()> {
+    copy_pack_files(existing_root, destination, false)?;
+    copy_pack_files(incoming_root, destination, true)?;
+    Ok(())
+}
+
+fn copy_pack_files(source: &Path, destination: &Path, skip_manifest: bool) -> Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        if from.is_dir() {
+            fs::create_dir_all(&to)?;
+            copy_pack_files(&from, &to, skip_manifest)?;
+        } else if !skip_manifest || from.strip_prefix(source).ok() != Some(Path::new("deck.json")) {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(from, to)?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_installed_directory(source: &Path, target: &Path) -> Result<()> {
+    let parent = target.parent().context("词组安装目录缺少父目录")?;
+    let backup = tempfile::Builder::new()
+        .prefix(".replace-")
+        .tempdir_in(parent)?;
+    let backup_path = backup.path().join("previous");
+    fs::rename(target, &backup_path)?;
+    if let Err(error) = fs::rename(source, target) {
+        let restore = fs::rename(&backup_path, target);
+        return Err(error).context(match restore {
+            Ok(()) => "无法安装新词组，已恢复原版本".to_string(),
+            Err(restore_error) => format!("无法安装新词组，恢复原版本也失败：{restore_error}"),
+        });
+    }
+    fs::remove_dir_all(backup_path)?;
+    Ok(())
+}
 
 fn collect_pack_files(root: &Path, current: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(current)? {
@@ -124,6 +208,20 @@ pub fn install_pack(
     packs_dir: &Path,
     legacy_resources: Option<&Path>,
 ) -> Result<DeckDefinition> {
+    install_pack_with_policy(
+        archive_path,
+        packs_dir,
+        legacy_resources,
+        ImportConflictPolicy::Skip,
+    )
+}
+
+pub fn install_pack_with_policy(
+    archive_path: &Path,
+    packs_dir: &Path,
+    legacy_resources: Option<&Path>,
+    policy: ImportConflictPolicy,
+) -> Result<DeckDefinition> {
     let archive = File::open(archive_path).context("无法打开词组 ZIP")?;
     ensure!(archive.metadata()?.len() <= MAX_ARCHIVE, "ZIP 超过 128 MiB");
     let mut archive = zip::ZipArchive::new(archive).context("文件不是可读取的 ZIP")?;
@@ -145,6 +243,12 @@ pub fn install_pack(
             names.insert(name.trim_end_matches('/').to_ascii_lowercase()),
             "ZIP 包含重复路径：{name}"
         );
+        if !directory {
+            let target = payload.join(&relative);
+            if target.try_exists()? {
+                bail!("ZIP 文件路径与已有目录冲突：{name}");
+            }
+        }
         if let Some(mode) = entry.unix_mode() {
             let file_type = mode & 0o170000;
             ensure!(
@@ -188,16 +292,59 @@ pub fn install_pack(
             .with_context(|| format!("图片无法读取：{}", image.path.display()))?;
     }
     let target = packs_dir.join(&deck.id);
-    ensure!(
-        !target.try_exists()?
-            && !load_catalog(packs_dir, legacy_resources)
-                .decks
-                .iter()
-                .any(|existing| existing.id == deck.id),
-        "已存在同 ID 的词组：{}",
-        deck.id
-    );
-    fs::rename(&payload, &target).context("无法将验证后的词组移动至安装目录")?;
+    let installed_exists = target.try_exists()?;
+    let exists = installed_exists
+        || load_catalog(packs_dir, legacy_resources)
+            .decks
+            .iter()
+            .any(|existing| existing.id == deck.id);
+    if exists && !installed_exists {
+        match policy {
+            ImportConflictPolicy::Skip => bail!("已存在同 ID 的词组：{}", deck.id),
+            ImportConflictPolicy::Overwrite => {
+                fs::rename(&payload, &target).context("无法将验证后的词组移动至安装目录")?;
+            }
+            ImportConflictPolicy::Incremental => {
+                let existing = load_catalog(packs_dir, legacy_resources)
+                    .decks
+                    .into_iter()
+                    .find(|existing| existing.id == deck.id)
+                    .context("找不到已有词组")?;
+                let merged = merge_deck_json(&existing, &deck);
+                let combined = staging.path().join("combined");
+                fs::create_dir(&combined)?;
+                merge_pack_files(&existing.asset_root, &payload, &combined)?;
+                fs::write(
+                    combined.join("deck.json"),
+                    serde_json::to_vec_pretty(&merged)?,
+                )?;
+                fs::rename(&combined, &target).context("无法迁移增量合并后的词组")?;
+            }
+        }
+    } else if exists {
+        match policy {
+            ImportConflictPolicy::Skip => bail!("已存在同 ID 的词组：{}", deck.id),
+            ImportConflictPolicy::Overwrite => {
+                replace_installed_directory(&payload, &target)
+                    .with_context(|| format!("无法覆盖词组：{}", deck.id))?;
+            }
+            ImportConflictPolicy::Incremental => {
+                let existing = read_deck(&target.join("deck.json"), &target)?;
+                let merged = merge_deck_json(&existing, &deck);
+                let combined = staging.path().join("combined");
+                fs::create_dir(&combined)?;
+                merge_pack_files(&target, &payload, &combined)?;
+                fs::write(
+                    combined.join("deck.json"),
+                    serde_json::to_vec_pretty(&merged)?,
+                )?;
+                replace_installed_directory(&combined, &target)
+                    .with_context(|| format!("无法增量更新词组：{}", deck.id))?;
+            }
+        }
+    } else {
+        fs::rename(&payload, &target).context("无法将验证后的词组移动至安装目录")?;
+    }
     deck.asset_root = target;
     Ok(deck)
 }

@@ -1,6 +1,20 @@
 use super::*;
-use crate::decks::DEFAULT_DECK_ID;
+use crate::decks::{read_deck, DEFAULT_DECK_ID};
 use std::time::Duration;
+
+fn write_test_pack(path: &Path, id: &str, name: &str, items: &[(&str, &str)]) {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    zip.start_file("deck.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    let items = items
+        .iter()
+        .map(|(prompt, answer)| serde_json::json!({"prompt": prompt, "canonical_name": answer}))
+        .collect::<Vec<_>>();
+    let deck = serde_json::json!({"id": id, "name": name, "items": items});
+    zip.write_all(&serde_json::to_vec(&deck).unwrap()).unwrap();
+    zip.finish().unwrap();
+}
 
 fn new_test_app(root: &Path) -> PracticeApp {
     let paths = RuntimePaths::resolve_with(|_| None, root);
@@ -88,8 +102,6 @@ fn local_mode_records_a_miss_without_starting_a_model_request() {
 
 #[test]
 fn importing_a_pack_refreshes_the_home_catalog_without_restart() {
-    use std::io::Write;
-
     let dir = tempfile::tempdir().unwrap();
     let paths = RuntimePaths::resolve_with(|_| None, dir.path());
     let mut app = PracticeApp::new(paths).unwrap();
@@ -97,24 +109,113 @@ fn importing_a_pack_refreshes_the_home_catalog_without_restart() {
     app.navigate(Page::Add);
 
     let archive = dir.path().join("sample.zip");
-    let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-    zip.start_file("deck.json", zip::write::SimpleFileOptions::default())
-        .unwrap();
-    zip.write_all(
-        br#"{"id":"sample","name":"Sample","items":[{"prompt":"A","canonical_name":"a"}]}"#,
-    )
-    .unwrap();
-    zip.finish().unwrap();
-    app.start_pack_import(archive);
+    write_test_pack(&archive, "sample", "Sample", &[("A", "a")]);
+    app.inspect_import_batch(vec![archive]);
     let ctx = egui::Context::default();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while app.import_rx.is_some() && std::time::Instant::now() < deadline {
         app.poll_pack_import(&ctx);
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(app.import_result, Some(Ok("Sample".into())));
+    assert_eq!(app.import_result, Some(Ok("已导入：Sample".into())));
     assert_eq!(app.page(), Page::Home);
     assert_eq!(app.decks()[0].id, "sample");
+}
+
+#[test]
+fn duplicate_batch_prompts_and_skip_keeps_the_first_pack() {
+    use crate::packs::ImportConflictPolicy;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve_with(|_| None, dir.path());
+    let mut app = PracticeApp::new(paths).unwrap();
+    let first = dir.path().join("first.zip");
+    let second = dir.path().join("second.zip");
+    write_test_pack(&first, "same", "First", &[("A", "first")]);
+    write_test_pack(&second, "same", "Second", &[("B", "second")]);
+    app.inspect_import_batch(vec![first.clone(), second.clone()]);
+    let ctx = egui::Context::default();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while app.import_rx.is_some() && std::time::Instant::now() < deadline {
+        app.poll_pack_import(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app.pending_import.as_ref().unwrap().conflicts, vec!["same"]);
+    let archives = app.pending_import.take().unwrap().archives;
+    app.start_pack_import(archives, ImportConflictPolicy::Skip);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while app.import_rx.is_some() && std::time::Instant::now() < deadline {
+        app.poll_pack_import(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let installed = read_deck(
+        &app.paths.packs_dir.join("same/deck.json"),
+        &app.paths.packs_dir.join("same"),
+    )
+    .unwrap();
+    assert_eq!(installed.name, "First");
+    assert!(app
+        .import_result
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .contains("本批次中已有相同 ID"));
+}
+
+#[test]
+fn duplicate_batch_overwrite_replaces_content_without_touching_history() {
+    use crate::packs::{install_pack_with_policy, ImportConflictPolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve_with(|_| None, dir.path());
+    let old = dir.path().join("old.zip");
+    let new = dir.path().join("new.zip");
+    write_test_pack(&old, "same", "Old", &[("A", "old")]);
+    write_test_pack(&new, "same", "New", &[("B", "new")]);
+    install_pack_with_policy(&old, &paths.packs_dir, None, ImportConflictPolicy::Skip).unwrap();
+    install_pack_with_policy(
+        &new,
+        &paths.packs_dir,
+        None,
+        ImportConflictPolicy::Overwrite,
+    )
+    .unwrap();
+    let installed = read_deck(
+        &paths.packs_dir.join("same/deck.json"),
+        &paths.packs_dir.join("same"),
+    )
+    .unwrap();
+    assert_eq!(installed.name, "New");
+    assert_eq!(installed.items.len(), 1);
+    assert!(installed.items.iter().any(|item| item.prompt == "B"));
+}
+
+#[test]
+fn incremental_merge_keeps_existing_items_and_prefers_incoming_prompt_and_assets() {
+    use crate::packs::{install_pack_with_policy, ImportConflictPolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve_with(|_| None, dir.path());
+    let old = dir.path().join("old.zip");
+    let new = dir.path().join("new.zip");
+    write_test_pack(&old, "same", "Old", &[("A", "old"), ("B", "kept")]);
+    write_test_pack(&new, "same", "New", &[("A", "updated"), ("C", "added")]);
+    install_pack_with_policy(&old, &paths.packs_dir, None, ImportConflictPolicy::Skip).unwrap();
+    install_pack_with_policy(
+        &new,
+        &paths.packs_dir,
+        None,
+        ImportConflictPolicy::Incremental,
+    )
+    .unwrap();
+    let installed = read_deck(
+        &paths.packs_dir.join("same/deck.json"),
+        &paths.packs_dir.join("same"),
+    )
+    .unwrap();
+    assert_eq!(installed.name, "New");
+    assert_eq!(installed.items.len(), 3);
+    assert_eq!(installed.item_for("A").unwrap().canonical_name, "updated");
+    assert_eq!(installed.item_for("B").unwrap().canonical_name, "kept");
+    assert_eq!(installed.item_for("C").unwrap().canonical_name, "added");
 }
 
 #[test]

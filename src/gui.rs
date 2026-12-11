@@ -107,6 +107,17 @@ enum PracticeResult {
     },
 }
 
+#[derive(Debug, Clone)]
+struct PendingImportBatch {
+    archives: Vec<PathBuf>,
+    conflicts: Vec<String>,
+}
+
+enum ImportWorkerMessage {
+    Inspected(Result<PendingImportBatch, String>),
+    Finished(Result<String, String>),
+}
+
 pub struct PracticeApp {
     pub paths: RuntimePaths,
     pub config: AppConfig,
@@ -129,7 +140,8 @@ pub struct PracticeApp {
     decks: Vec<DeckDefinition>,
     resource_warnings: Vec<String>,
     import_result: Option<Result<String, String>>,
-    import_rx: Option<Receiver<Result<String, String>>>,
+    import_rx: Option<Receiver<ImportWorkerMessage>>,
+    pending_import: Option<PendingImportBatch>,
     stats: Vec<anyhow::Result<crate::history::DeckPersonalStats>>,
     mastery: MasteryOverview,
     mastery_rows: Vec<crate::scheduler::SymbolMasteryRow>,
@@ -184,6 +196,7 @@ impl PracticeApp {
             resource_warnings: catalog.warnings,
             import_result: None,
             import_rx: None,
+            pending_import: None,
             stats: Vec::new(),
             mastery: MasteryOverview::default(),
             mastery_rows: Vec::new(),
@@ -271,7 +284,7 @@ impl PracticeApp {
             let result = crate::packs::export_pack(&deck, &destination)
                 .map(|_| format!("已导出：{}", destination.display()))
                 .map_err(|err| format!("{err:#}"));
-            let _ = tx.send(result);
+            let _ = tx.send(ImportWorkerMessage::Finished(result));
         });
     }
 
@@ -293,17 +306,99 @@ impl PracticeApp {
         }
     }
 
-    fn start_pack_import(&mut self, archive: PathBuf) {
+    fn inspect_import_batch(&mut self, archives: Vec<PathBuf>) {
+        let paths = self.paths.clone();
+        let (tx, rx) = mpsc::channel();
+        self.import_result = None;
+        self.pending_import = None;
+        self.import_rx = Some(rx);
+        std::thread::spawn(move || {
+            let mut outcomes = Vec::new();
+            let installed: HashSet<_> = load_catalog(&paths.packs_dir, Some(&paths.resources_dir))
+                .decks
+                .into_iter()
+                .map(|deck| deck.id)
+                .collect();
+            let mut conflicts = Vec::new();
+            let mut seen = HashSet::new();
+            for archive in &archives {
+                match crate::packs::pack_deck_id(archive) {
+                    Ok(id) => {
+                        let duplicate_in_batch = !seen.insert(id.clone());
+                        if installed.contains(&id) || duplicate_in_batch {
+                            conflicts.push(id.clone());
+                        }
+                        outcomes.push(Ok(()));
+                    }
+                    Err(err) => outcomes.push(Err(format!("{}：{err:#}", archive.display()))),
+                }
+            }
+            let invalid: Vec<_> = outcomes.into_iter().filter_map(Result::err).collect();
+            let batch = PendingImportBatch {
+                archives,
+                conflicts,
+            };
+            let message = if invalid.is_empty() {
+                ImportWorkerMessage::Inspected(Ok(batch))
+            } else {
+                ImportWorkerMessage::Inspected(Err(invalid.join("\n")))
+            };
+            let _ = tx.send(message);
+        });
+        self.pending_import = None;
+    }
+
+    fn start_pack_import(
+        &mut self,
+        archives: Vec<PathBuf>,
+        policy: crate::packs::ImportConflictPolicy,
+    ) {
         let paths = self.paths.clone();
         let (tx, rx) = mpsc::channel();
         self.import_result = None;
         self.import_rx = Some(rx);
         std::thread::spawn(move || {
-            let result =
-                crate::packs::install_pack(&archive, &paths.packs_dir, Some(&paths.resources_dir))
-                    .map(|deck| deck.name)
-                    .map_err(|err| format!("{err:#}"));
-            let _ = tx.send(result);
+            let mut lines = Vec::new();
+            let mut succeeded = false;
+            let mut imported_ids = HashSet::new();
+            for archive in archives {
+                let id = match crate::packs::pack_deck_id(&archive) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        lines.push(format!("失败 {}：{err:#}", archive.display()));
+                        continue;
+                    }
+                };
+                if !imported_ids.insert(id.clone())
+                    && policy == crate::packs::ImportConflictPolicy::Skip
+                {
+                    lines.push(format!("跳过 {}：本批次中已有相同 ID", archive.display()));
+                    continue;
+                }
+                match crate::packs::install_pack_with_policy(
+                    &archive,
+                    &paths.packs_dir,
+                    Some(&paths.resources_dir),
+                    policy,
+                ) {
+                    Ok(deck) => {
+                        succeeded = true;
+                        lines.push(format!("已导入：{}", deck.name));
+                    }
+                    Err(err)
+                        if policy == crate::packs::ImportConflictPolicy::Skip
+                            && err.to_string().contains("已存在同 ID") =>
+                    {
+                        lines.push(format!("跳过 {}：已安装同 ID 词组", archive.display()));
+                    }
+                    Err(err) => lines.push(format!("失败 {}：{err:#}", archive.display())),
+                }
+            }
+            let _ = tx.send(ImportWorkerMessage::Finished(if succeeded {
+                Ok(lines.join("\n"))
+            } else {
+                Err(lines.join("\n"))
+            }));
         });
     }
 
@@ -311,49 +406,99 @@ impl PracticeApp {
         let Some(rx) = &self.import_rx else {
             return;
         };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
+        let message = match rx.try_recv() {
+            Ok(message) => message,
             Err(mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
-            Err(mpsc::TryRecvError::Disconnected) => Err("导入线程意外退出".into()),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                ImportWorkerMessage::Finished(Err("导入线程意外退出".into()))
+            }
         };
         self.import_rx = None;
-        if result.is_ok() {
-            self.navigate(Page::Home);
-            let catalog = load_catalog(&self.paths.packs_dir, Some(&self.paths.resources_dir));
-            self.decks = catalog.decks;
-            self.resource_warnings = catalog.warnings;
+        match message {
+            ImportWorkerMessage::Inspected(Ok(batch)) if batch.conflicts.is_empty() => {
+                self.start_pack_import(batch.archives, crate::packs::ImportConflictPolicy::Skip);
+            }
+            ImportWorkerMessage::Inspected(Ok(batch)) => self.pending_import = Some(batch),
+            ImportWorkerMessage::Inspected(Err(error)) => self.import_result = Some(Err(error)),
+            ImportWorkerMessage::Finished(result) => {
+                if result
+                    .as_ref()
+                    .is_ok_and(|report| report.contains("已导入："))
+                {
+                    self.navigate(Page::Home);
+                    let catalog =
+                        load_catalog(&self.paths.packs_dir, Some(&self.paths.resources_dir));
+                    self.decks = catalog.decks;
+                    self.resource_warnings = catalog.warnings;
+                }
+                self.import_result = Some(result);
+            }
         }
-        self.import_result = Some(result);
+    }
+
+    fn render_import_conflicts(&mut self, ctx: &egui::Context) {
+        let Some(batch) = self.pending_import.clone() else {
+            return;
+        };
+        let mut action = None;
+        egui::Window::new("发现重复词组 ID")
+            .collapsible(false)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label("同 ID 词组将影响本地安装内容。选择本批次冲突处理方式：");
+                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                    for id in &batch.conflicts { ui.label(format!("• {id}")); }
+                });
+                ui.label("跳过：本机同 ID 全跳过；本批次重复 ID 保留首个 ZIP。覆盖：ZIP 替换词组文件。增量：按 prompt 合并，ZIP 同名条目优先。训练记录均保留。");
+                ui.horizontal(|ui| {
+                    if ui.button("全部跳过重复项").clicked() {
+                        action = Some(Some(crate::packs::ImportConflictPolicy::Skip));
+                    }
+                    if ui.button("覆盖重复项").clicked() {
+                        action = Some(Some(crate::packs::ImportConflictPolicy::Overwrite));
+                    }
+                    if ui.button("增量合并重复项").clicked() {
+                        action = Some(Some(crate::packs::ImportConflictPolicy::Incremental));
+                    }
+                    if ui.button("取消").clicked() { action = Some(None); }
+                });
+            });
+        if let Some(action) = action {
+            self.pending_import = None;
+            if let Some(policy) = action {
+                self.start_pack_import(batch.archives, policy);
+            }
+        }
     }
 
     fn render_pack_import(&mut self, ui: &mut egui::Ui) {
         if ui
             .add_enabled(
-                self.import_rx.is_none(),
-                egui::Button::new("导入词组包 ZIP…"),
+                self.import_rx.is_none() && self.pending_import.is_none(),
+                egui::Button::new("选择 ZIP（可多选）…"),
             )
             .clicked()
         {
-            if let Some(path) = rfd::FileDialog::new()
+            if let Some(paths) = rfd::FileDialog::new()
                 .add_filter("词组包", &["zip"])
-                .pick_file()
+                .pick_files()
             {
-                self.start_pack_import(path);
+                self.inspect_import_batch(paths);
                 ui.ctx().request_repaint();
             }
         }
         if self.import_rx.is_some() {
-            ui.label(muted("正在导入词组包…"));
+            ui.label(muted("正在检查或导入词组包…"));
         }
         match &self.import_result {
-            Some(Ok(name)) => {
-                ui.label(format!("已安装：{name}"));
+            Some(Ok(report)) => {
+                ui.label(report);
             }
             Some(Err(err)) => {
-                ui.colored_label(Color32::DARK_RED, format!("导入失败：{err}"));
+                ui.colored_label(Color32::DARK_RED, err);
             }
             None => {}
         }
@@ -1735,6 +1880,7 @@ impl eframe::App for PracticeApp {
         let before = self.in_flight.len();
         self.poll_judgements();
         self.poll_pack_import(ctx);
+        self.render_import_conflicts(ctx);
         if self.in_flight.len() != before {
             ctx.request_repaint();
         } else if !self.in_flight.is_empty() {
