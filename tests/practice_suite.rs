@@ -84,6 +84,8 @@ fn math_fixture() -> String {
 }
 
 fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+    // Windows can inherit nonblocking mode from the mock listener.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .unwrap();
