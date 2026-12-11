@@ -1,50 +1,40 @@
-# EnglishPractice：标点符号名称练习
+# EnglishPractice
 
-## 安装与启动
+EnglishPractice 是一款用 Rust / egui 编写的桌面英语练习软件。**程序与题库分开分发**：首次启动不带题库，标点、数学表达式、情绪词和图片词汇都以单独的词组包安装。
 
-本项目已使用 **Rust** 重构，基于成熟生态组件构建原生桌面 GUI：
-- **GUI 框架**：`eframe` / `egui`
-- **本地存储**：`rusqlite`（内置捆绑 SQLite）
-- **网络与序列化**：`ureq`（`rustls` TLS）+ `serde` / `serde_json`
-- **加权随机池**：`rand`（`WeightedIndex`）
+## 启动与安装词组包
 
-在项目根目录（需安装 Rust 1.80+ 工具链）运行：
+使用当前稳定版 Rust，在项目根目录执行 `cargo run --release --locked`，或运行已构建的可执行文件。
 
-```powershell
-cargo build --release
-cargo run --release
+1. 从信任的来源取得词组包 ZIP。导入时不需要解压。
+2. 在首页点击 **导入词组包 ZIP…**，选中 ZIP。导入成功后，练习组立即显示在首页。
+3. 点击 **开始练习** 或 **浏览**。在 **统计 → 掌握度总览** 可查看最近对错和出题概率，并调整训练倾向。
+
+本仓库目前不发布题库，也没有内置下载商店。制作自己的词组包请参考[词组包格式](docs/deck-packs.md)。应用不覆盖同 ID 的已安装包；学习历史存在独立的 SQLite 数据库中，与词组包文件分开。
+
+## 练习方式
+
+| 词组 | 如何练习 |
+| --- | --- |
+| 标点或文本 | 输入英文答案。默认先在本地匹配，未命中时请模型判定；也可设置为仅本地或仅模型。仅提供本地答案的包可选本地模式。 |
+| 数学表达式 | 安装数学包，勾选要练习的符号。模型生成 LaTeX 公式并逐项判定英文读法，仅记录当题抽中的目标符号。符号选择保存在本机。 |
+| 情绪词 | 模型生成情境或定义题，应用打乱选项后在本地判分。 |
+| 图片词汇 | 看图输入英文名称，完全离线，应用显示标准答案与图片署名。 |
+
+出题根据最近作答的遗忘曲线、近期冷却和个人设置的训练倾向加权。跳过模型请求只会丢弃迟到的结果，已经发出的请求仍可能由模型服务处理。
+
+## 个人配置与数据
+
+默认位置为 `local/config.json`、`local/practice.db` 和 `local/packs/`。路径、判题模式、模型接口及 API 密钥配置见[配置说明](config/README.md)。模型模式会向你配置的接口发送当前练习内容和提交的答案；请只安装可信词组包。不要提交 `local/` 或 API 密钥。
+
+旧版独立 `resources/` 目录仍可读取，可通过 `ENGLISHPRACTICE_RESOURCES` 指定；新版仓库与程序不附带该目录。只要词组 ID 和词条键不变，旧练习记录可继续使用。
+
+## 开发与测试
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
-启动后打开中文桌面练习窗口：
-- 输入标点符号对应的英文名称，按 `Enter` 或点击 **检查答案**，后台线程异步请求 OpenAI 兼容接口完成判定。
-- 可随时点击 **跳过 / 下一题** 切换符号，或拖动底部 **用户训练倾向权重** 滑块（默认 `0` 无倾向，正数优先训练，负数减少出现）。
-- 首次运行会在 `local/` 自动生成个人 `config.json`、提示词文件与 `practice.db` 数据库；API 密钥请存放在 `local/config.json` 或环境变量 `ENGLISHPRACTICE_API_KEY` 中，切勿写入 Git 跟踪文件。
-
-如需双击启动，可在本地创建被 Git 忽略的 `run_local.bat`，直接启动编译后的 `target\release\english_practice.exe`（若尚未编译则回退执行 `cargo run --release`）。
-
-## 出题权重与遗忘曲线机制
-
-1. **固定 10 槽记忆窗口**：每个符号最多保留最近 `history_limit`（默认 `10`）次作答槽位，第 11 次及更早记录不再参与计算。
-2. **空槽最高权重与时间衰减**：空槽具有基础权重 `u = unseen_prior`（默认 `3.0 > 1.0`）。每次真实作答具有结果值 `e`（答对 `0.0`，答错 `1.0`）以及按半衰期 `forgetting_half_life_days`（默认 `14` 天）指数衰减的记忆保持系数 $d_k = 2^{-\Delta t / T_{1/2}}$；单槽权重 $s_k = d_k \cdot e_k + (1 - d_k) \cdot u$。随着时间推移（$d_k \to 0$），即使曾连续答对填满 10 槽，旧槽位也会平滑回升并趋近空槽权重 $u$。
-3. **有符号用户倾向权重**：10 个槽位的均值（带最小正数保底 `0.02`）乘以 $2^{\text{user\_bias} / \text{user\_bias\_scale}}$（默认范围 `[-10, 10]`，`0` 为中性倍乘 `1.0`）。
-4. **近期防重与归一化随机池**：全局最近出现的 `recent_exclusion`（默认 `10`）个题目权重置为 `0`，其余所有符号权重总和严格归一化为 `1.0` 后按概率抽样。
-
-## 配置与测试
-
-`config/` 保存公共配置与提示词参考模板，个人运行文件保存在 Git 忽略的 `local/`。程序不会自动加载 YAML 或 `.env`。
-
-运行完整回归测试与静态检查：
-
-```powershell
-cargo test
-cargo clippy --all-targets -- -D warnings
-```
-
-测试通过 `tempfile::TempDir` 完全隔离配置与 SQLite 数据库，不会读取或修改 `local/` 下的个人数据。
-
-## 项目目录
-
-- `src/`：Rust 源码模块（`symbols.rs`、`config.rs`、`history.rs`、`scheduler.rs`、`ai_judge.rs`、`gui.rs`、`main.rs`）。
-- `tests/`：集成与数学模型回归测试。
-- `config/`：公共配置与提示词参考模板。
-- `local/`：本地私有的配置、提示词与 SQLite 练习记录（Git 忽略）。
+测试在临时目录生成小型词组包和本地模型替身，不依赖真实题库、模型密钥或个人数据。

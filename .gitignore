@@ -34,6 +34,7 @@ secrets.yml
 
 # Local data, logs, and runtime output
 /local/
+/resources/
 /data/
 /output/
 /logs/

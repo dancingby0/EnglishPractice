@@ -1,0 +1,15 @@
+{
+  "base_url": "https://api.openai.com/v1",
+  "api_key": "YOUR_API_KEY",
+  "model": "gpt-4o-mini",
+  "temperature": 0.0,
+  "timeout_seconds": 30.0,
+  "judge_mode": "hybrid",
+  "max_concurrent_model_requests": 2,
+  "history_limit": 10,
+  "recent_exclusion": 10,
+  "forgetting_half_life_days": 14.0,
+  "unseen_prior": 3.0,
+  "user_bias_range": [-10.0, 10.0],
+  "user_bias_scale": 3.0
+}

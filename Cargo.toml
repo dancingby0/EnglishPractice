@@ -1,17 +1,21 @@
 [package]
 name = "english_practice"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Desktop English punctuation-name practice built with Rust and egui"
+description = "Desktop English practice with installable deck packs"
 
 [dependencies]
 anyhow = "1.0"
 eframe = "0.32.0"
+latex-rust = { version = "2.1.1", features = ["png"] }
+png = "0.17"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rand = "0.8.5"
+regex = "1.11"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = "2.12.1", features = ["json"] }
-
-[dev-dependencies]
+zip = { version = "4", default-features = false, features = ["deflate"] }
 tempfile = "3"
+rfd = "0.15"

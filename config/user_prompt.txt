@@ -1,4 +1,0 @@
-判定用户输入名称是否匹配。符号：{symbol}
-标准名称：{canonical_name}
-用户回答：{answer}
-只返回 system prompt 指定 JSON。
