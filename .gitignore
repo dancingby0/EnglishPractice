@@ -48,3 +48,6 @@ secrets.yml
 # OS artifacts
 .DS_Store
 Thumbs.db
+
+# Locally exported practice packs (not part of the software repository)
+/deck-packs/

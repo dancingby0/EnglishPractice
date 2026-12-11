@@ -3,7 +3,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::decks::{load_catalog, read_deck, DeckDefinition};
@@ -13,6 +13,56 @@ const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
 const MAX_TOTAL: u64 = 256 * 1024 * 1024;
 const MAX_ENTRY: u64 = 16 * 1024 * 1024;
 const MAX_TEXT: u64 = 2 * 1024 * 1024;
+
+fn collect_pack_files(root: &Path, current: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_pack_files(root, &path, files)?;
+        } else if path.is_file() {
+            files.push(path.strip_prefix(root)?.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// Exports one installed deck directory without modifying the installed pack.
+pub fn export_pack(deck: &DeckDefinition, destination: &Path) -> Result<()> {
+    ensure!(deck.asset_root.is_dir(), "词组尚未安装，无法导出");
+    let root = deck.asset_root.canonicalize()?;
+    let destination = destination.to_path_buf();
+    ensure!(
+        destination.extension().and_then(|ext| ext.to_str()) == Some("zip"),
+        "导出文件必须使用 .zip 扩展名"
+    );
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary =
+        tempfile::NamedTempFile::new_in(destination.parent().unwrap_or_else(|| Path::new(".")))?;
+    let mut zip = zip::ZipWriter::new(temporary);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut files = Vec::new();
+    collect_pack_files(&root, &root, &mut files)?;
+    files.sort();
+    ensure!(
+        files.iter().any(|path| path == Path::new("deck.json")),
+        "安装词组缺少 deck.json"
+    );
+    for relative in files {
+        let name = relative.to_string_lossy().replace('\\', "/");
+        zip.start_file(&name, options)?;
+        zip.write_all(&fs::read(root.join(relative))?)?;
+    }
+    let temporary = zip.finish()?;
+    temporary
+        .persist(&destination)
+        .map_err(|error| error.error)
+        .with_context(|| format!("无法写入导出文件：{}", destination.display()))?;
+    Ok(())
+}
 
 fn safe_segment(segment: &str) -> bool {
     !segment.is_empty()

@@ -262,6 +262,37 @@ impl PracticeApp {
         &self.decks
     }
 
+    fn export_pack(&mut self, index: usize, destination: PathBuf) {
+        let deck = self.decks[index].clone();
+        let (tx, rx) = mpsc::channel();
+        self.import_result = None;
+        self.import_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::packs::export_pack(&deck, &destination)
+                .map(|_| format!("已导出：{}", destination.display()))
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx.send(result);
+        });
+    }
+
+    fn choose_export_destination(&mut self, index: usize) {
+        let deck = &self.decks[index];
+        let default_dir = self
+            .paths
+            .resources_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("deck-packs");
+        if let Some(path) = rfd::FileDialog::new()
+            .set_directory(&default_dir)
+            .set_file_name(format!("{}.zip", deck.id))
+            .add_filter("词组包", &["zip"])
+            .save_file()
+        {
+            self.export_pack(index, path);
+        }
+    }
+
     fn start_pack_import(&mut self, archive: PathBuf) {
         let paths = self.paths.clone();
         let (tx, rx) = mpsc::channel();
@@ -1167,6 +1198,7 @@ impl PracticeApp {
                     return;
                 }
                 let mut selected = None;
+                let mut export_requested = None;
                 surface().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let name_width = (ui.available_width() - 330.0).max(100.0);
@@ -1227,11 +1259,24 @@ impl PracticeApp {
                                     {
                                         selected = Some(Page::BrowseDeck(index));
                                     }
+                                    if ui
+                                        .add_enabled(
+                                            self.import_rx.is_none(),
+                                            egui::Button::new("导出"),
+                                        )
+                                        .on_hover_text("导出为 ZIP")
+                                        .clicked()
+                                    {
+                                        export_requested = Some(index);
+                                    }
                                 });
                                 ui.end_row();
                             }
                         });
                 });
+                if let Some(index) = export_requested {
+                    self.choose_export_destination(index);
+                }
                 if let Some(page) = selected {
                     self.navigate(page);
                 }

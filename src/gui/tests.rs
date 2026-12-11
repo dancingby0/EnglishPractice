@@ -118,6 +118,34 @@ fn importing_a_pack_refreshes_the_home_catalog_without_restart() {
 }
 
 #[test]
+fn export_pack_round_trips_without_changing_the_installed_pack() {
+    use crate::packs::{export_pack, install_pack};
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve_with(|_| None, dir.path());
+    fs::create_dir_all(&paths.packs_dir).unwrap();
+    let source = dir.path().join("source.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+    zip.start_file("deck.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(
+        br#"{"id":"sample","name":"Sample","items":[{"prompt":"A","canonical_name":"a"}]}"#,
+    )
+    .unwrap();
+    zip.finish().unwrap();
+
+    let deck = install_pack(&source, &paths.packs_dir, None).unwrap();
+    let before = fs::read(deck.asset_root.join("deck.json")).unwrap();
+    let destination = dir.path().join("exports/sample-copy.zip");
+    export_pack(&deck, &destination).unwrap();
+    let imported = tempfile::tempdir().unwrap();
+    let copy = install_pack(&destination, imported.path(), None).unwrap();
+    assert_eq!(copy.id, "sample");
+    assert_eq!(fs::read(deck.asset_root.join("deck.json")).unwrap(), before);
+}
+
+#[test]
 fn public_config_matches_defaults() {
     let config = AppConfig::from_json_str(
         include_str!("../../config/config.example.json"),
