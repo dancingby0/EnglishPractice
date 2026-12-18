@@ -19,3 +19,6 @@ ureq = { version = "2.12.1", features = ["json"] }
 zip = { version = "4", default-features = false, features = ["deflate"] }
 tempfile = "3"
 rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+rodio = { version = "0.20.1", default-features = false, features = ["vorbis"] }

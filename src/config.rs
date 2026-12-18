@@ -383,6 +383,13 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             symbol TEXT NOT NULL,
             selected INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (deck_id, symbol)
+        );
+        CREATE TABLE IF NOT EXISTS emotion_group_state (
+            deck_id TEXT PRIMARY KEY,
+            mode TEXT NOT NULL DEFAULT 'random',
+            group_size INTEGER NOT NULL DEFAULT 20,
+            groups TEXT NOT NULL DEFAULT '[]',
+            current_group INTEGER NOT NULL DEFAULT 0
         );",
     )
     .context("初始化 SQLite 数据表失败")?;

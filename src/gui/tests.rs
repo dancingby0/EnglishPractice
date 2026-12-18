@@ -78,6 +78,65 @@ fn skipped_requests_count_until_finished_and_local_answers_still_work() {
 }
 
 #[test]
+fn emotion_writing_discards_late_generation_and_grading_results() {
+    for leave_page in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = new_test_app(dir.path());
+        let index = app
+            .decks
+            .iter()
+            .position(|deck| deck.id == DEFAULT_DECK_ID)
+            .unwrap();
+        app.navigate(Page::Practice(index));
+        app.set_emotion_mode(EmotionQuizMode::ContextSentence);
+        for grading in [false, true] {
+            let (finish, wait) = mpsc::channel();
+            app.start_model_request("pending", None, move || {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                if grading {
+                    PracticeResult::EmotionSentenceJudgement {
+                        deck_id: DEFAULT_DECK_ID.into(),
+                        word: "?".into(),
+                        answer: "stale sentence".into(),
+                        outcome: Ok(EmotionJudgement {
+                            correct: true,
+                            reason: "stale feedback".into(),
+                        }),
+                    }
+                } else {
+                    PracticeResult::EmotionScenario(Ok(EmotionScenario {
+                        context: "stale scenario".into(),
+                    }))
+                }
+            });
+            if leave_page {
+                app.navigate(Page::Home);
+            } else {
+                app.set_emotion_mode(if grading {
+                    EmotionQuizMode::ContextSentence
+                } else {
+                    EmotionQuizMode::WriteDefinition
+                });
+            }
+            finish.send(()).unwrap();
+            let message = app.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            app.tx.send(message).unwrap();
+            app.poll_judgements();
+            assert!(app.emotion_scenario.is_none());
+            assert!(!app.current_answered);
+            assert!(app.feedback_text.is_empty());
+            assert!(app.in_flight.is_empty());
+            assert_eq!(
+                load_deck_personal_stats(&app.paths.database_path, DEFAULT_DECK_ID)
+                    .unwrap()
+                    .total_attempts,
+                0
+            );
+        }
+    }
+}
+
+#[test]
 fn local_mode_records_a_miss_without_starting_a_model_request() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = new_test_app(dir.path());
@@ -105,7 +164,8 @@ fn importing_a_pack_refreshes_the_home_catalog_without_restart() {
     let dir = tempfile::tempdir().unwrap();
     let paths = RuntimePaths::resolve_with(|_| None, dir.path());
     let mut app = PracticeApp::new(paths).unwrap();
-    assert!(app.decks().is_empty());
+    assert_eq!(app.decks().len(), 1);
+    assert_eq!(app.decks()[0].id, crate::chinese_english::PARENT_DECK_ID);
     app.navigate(Page::Add);
 
     let archive = dir.path().join("sample.zip");
@@ -120,6 +180,122 @@ fn importing_a_pack_refreshes_the_home_catalog_without_restart() {
     assert_eq!(app.import_result, Some(Ok("已导入：Sample".into())));
     assert_eq!(app.page(), Page::Home);
     assert_eq!(app.decks()[0].id, "sample");
+}
+
+#[test]
+fn chinese_english_practice_works_without_a_config_or_model_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("words");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("animals.txt"), "猫,cat\n狗,dog\n").unwrap();
+    let mut app = new_test_app(dir.path());
+    app.chinese_english_source = source;
+    app.navigate(Page::ChineseEnglishSelect);
+    let index = app
+        .decks
+        .iter()
+        .position(|deck| deck.name == "animals")
+        .unwrap();
+    fs::remove_file(&app.paths.config_path).unwrap();
+    app.navigate(Page::Practice(index));
+    let item = app
+        .active_deck()
+        .unwrap()
+        .item_for(app.current_symbol.as_deref().unwrap())
+        .unwrap();
+    assert!(matches!(item.display_title(), "猫" | "狗"));
+    app.answer_input = item.canonical_name.clone();
+    app.submit_current(None);
+    assert_eq!(app.feedback_kind, FeedbackKind::Correct);
+    assert!(app.current_answered);
+    assert!(app.in_flight.is_empty());
+}
+
+#[test]
+fn chinese_english_categories_export_and_reimport_as_packs() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("words");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("animals.txt"), "猫,cat\n猫,kitten\n狗,dog\n").unwrap();
+    let mut app = new_test_app(dir.path());
+    app.chinese_english_source = source;
+    app.navigate(Page::ChineseEnglishSelect);
+    let index = app
+        .decks
+        .iter()
+        .position(|deck| deck.name == "animals")
+        .unwrap();
+    let generated = app.decks[index].clone();
+    assert!(app.chinese_english_generated.contains(&generated.id));
+
+    let archive = dir.path().join("exports/animals.zip");
+    crate::packs::export_pack_definition(&generated, &archive).unwrap();
+    let installed = crate::packs::install_pack(
+        &archive,
+        &app.paths.packs_dir,
+        Some(&app.paths.resources_dir),
+    )
+    .unwrap();
+    assert_eq!(installed.id, generated.id);
+    assert_eq!(installed.mode, DeckMode::ChineseToEnglish);
+    assert_eq!(installed.items.len(), 2);
+    assert_eq!(installed.items[0].prompt, "猫");
+    assert_eq!(installed.items[0].canonical_name, "cat");
+    assert!(installed.items[0].matches_answer("CAT").is_some());
+    assert!(installed.items[0].matches_answer("KITTEN").is_some());
+
+    app.refresh_catalog_from_disk();
+    assert!(app
+        .decks
+        .iter()
+        .any(|deck| deck.id == crate::chinese_english::PARENT_DECK_ID));
+    app.navigate(Page::ChineseEnglishSelect);
+    let matches: Vec<_> = app
+        .decks
+        .iter()
+        .filter(|deck| deck.name == "animals")
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(
+        matches[0].asset_root,
+        app.paths.packs_dir.join(&installed.id)
+    );
+    assert!(!app.chinese_english_generated.contains(&installed.id));
+
+    let installed_index = app
+        .decks
+        .iter()
+        .position(|deck| deck.id == installed.id)
+        .unwrap();
+    fs::remove_file(&app.paths.config_path).unwrap();
+    app.navigate(Page::Practice(installed_index));
+    let item = app
+        .active_deck()
+        .unwrap()
+        .item_for(app.current_symbol.as_deref().unwrap())
+        .unwrap();
+    let answer = item.canonical_name.clone();
+    app.answer_input = answer.to_uppercase();
+    app.submit_current(None);
+    assert_eq!(app.feedback_kind, FeedbackKind::Correct);
+    assert!(app.current_answered);
+    assert!(app.in_flight.is_empty());
+}
+
+#[test]
+fn text_vocabulary_uses_display_label_as_the_practice_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck_dir = dir.path().join("english_vocabulary");
+    fs::create_dir_all(&deck_dir).unwrap();
+    fs::write(
+        deck_dir.join("deck.json"),
+        r#"{"id":"english_vocabulary","name":"英语词汇","items":[{"prompt":"legitimately","display_label":"合法地","canonical_name":"legitimately"}]}"#,
+    )
+    .unwrap();
+    let deck = read_deck(&deck_dir.join("deck.json"), &deck_dir).unwrap();
+    let item = deck.item_for("legitimately").unwrap();
+    assert_eq!(item.display_title(), "合法地");
+    assert_eq!(item.canonical_name, "legitimately");
 }
 
 #[test]
@@ -244,6 +420,245 @@ fn export_pack_round_trips_without_changing_the_installed_pack() {
     let copy = install_pack(&destination, imported.path(), None).unwrap();
     assert_eq!(copy.id, "sample");
     assert_eq!(fs::read(deck.asset_root.join("deck.json")).unwrap(), before);
+}
+
+#[test]
+fn deleting_a_deck_removes_its_files_and_practice_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve_with(|_| None, dir.path());
+    fs::create_dir_all(paths.packs_dir.join(DEFAULT_DECK_ID)).unwrap();
+    fs::write(
+        paths.packs_dir.join(DEFAULT_DECK_ID).join("deck.json"),
+        r#"{"id":"punctuation","name":"test","items":[{"prompt":"?","canonical_name":"question mark"}]}"#,
+    )
+    .unwrap();
+    let other = dir.path().join("other.zip");
+    write_test_pack(&other, "other", "Other", &[("x", "y")]);
+    crate::packs::install_pack(&other, &paths.packs_dir, None).unwrap();
+    let mut app = PracticeApp::new(paths).unwrap();
+
+    let index = app
+        .decks
+        .iter()
+        .position(|deck| deck.id == DEFAULT_DECK_ID)
+        .unwrap();
+    let selected = std::collections::HashSet::from(["?".to_string()]);
+    crate::history::record_attempt_for_deck(
+        &app.paths.database_path,
+        DEFAULT_DECK_ID,
+        "?",
+        "question mark",
+        true,
+    )
+    .unwrap();
+    crate::history::record_attempt_for_deck(&app.paths.database_path, "other", "x", "y", false)
+        .unwrap();
+    crate::history::set_user_bias_for_deck(&app.paths.database_path, DEFAULT_DECK_ID, "?", 2.0)
+        .unwrap();
+    crate::history::save_deck_selection_set(
+        &app.paths.database_path,
+        DEFAULT_DECK_ID,
+        &app.decks[index].items,
+        &selected,
+    )
+    .unwrap();
+
+    let default_dir = app.paths.packs_dir.join(DEFAULT_DECK_ID);
+    app.delete_deck(DEFAULT_DECK_ID);
+    assert_eq!(app.feedback_kind, FeedbackKind::Neutral);
+    assert!(!default_dir.exists());
+    assert!(!app.decks.iter().any(|deck| deck.id == DEFAULT_DECK_ID));
+    assert!(app.decks.iter().any(|deck| deck.id == "other"));
+    assert!(app
+        .decks
+        .iter()
+        .any(|deck| deck.id == crate::chinese_english::PARENT_DECK_ID));
+
+    assert_eq!(
+        crate::history::load_deck_personal_stats(&app.paths.database_path, DEFAULT_DECK_ID)
+            .unwrap()
+            .total_attempts,
+        0
+    );
+    assert_eq!(
+        crate::history::load_deck_personal_stats(&app.paths.database_path, "other")
+            .unwrap()
+            .total_attempts,
+        1
+    );
+    assert_eq!(
+        crate::history::get_user_bias_for_deck(&app.paths.database_path, DEFAULT_DECK_ID, "?")
+            .unwrap(),
+        0.0
+    );
+    assert!(
+        crate::history::load_deck_selection_map(&app.paths.database_path, DEFAULT_DECK_ID)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn uninstall_refuses_directories_outside_pack_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("source");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("deck.json"), "{}").unwrap();
+    let mut deck = crate::chinese_english::parent_deck();
+    deck.asset_root = outside.clone();
+    let result = crate::packs::uninstall_pack(
+        &deck,
+        &dir.path().join("packs"),
+        &dir.path().join("resources"),
+    );
+    assert!(result.is_err());
+    assert!(outside.exists());
+}
+
+#[test]
+fn emotion_group_training_persists_and_jumps_groups() {
+    use crate::emotion_quiz::EmotionTrainingMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve_with(|_| None, dir.path());
+    let installed = paths.packs_dir.join("emotions");
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(
+        installed.join("deck.json"),
+        r#"{"id":"emotions","name":"Emotion fixture","mode":"emotion_quiz","system_prompt":"sys","user_prompt":"{word} {meaning}","items":[{"prompt":"happy","canonical_name":"happy"},{"prompt":"sad","canonical_name":"sad"},{"prompt":"angry","canonical_name":"angry"},{"prompt":"calm","canonical_name":"calm"},{"prompt":"proud","canonical_name":"proud"}]}"#,
+    )
+    .unwrap();
+    let mut app = PracticeApp::new(paths.clone()).unwrap();
+    let index = app
+        .decks
+        .iter()
+        .position(|deck| deck.id == "emotions")
+        .unwrap();
+
+    app.set_emotion_group_size(index, 2);
+    assert_eq!(
+        app.emotion_training
+            .groups
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        vec![2, 2, 1]
+    );
+    assert_eq!(app.emotion_training.mode, EmotionTrainingMode::Random);
+    app.set_emotion_training_mode(index, EmotionTrainingMode::Grouped);
+    app.jump_emotion_group(index, 2);
+    assert_eq!(app.emotion_training.mode, EmotionTrainingMode::Grouped);
+    assert_eq!(app.emotion_training.current_group, 2);
+
+    let stored = crate::history::load_emotion_group_state(&paths.database_path, "emotions")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, app.emotion_training);
+
+    let mut restarted = PracticeApp::new(paths).unwrap();
+    let restarted_index = restarted
+        .decks
+        .iter()
+        .position(|deck| deck.id == "emotions")
+        .unwrap();
+    restarted.ensure_emotion_group_state(restarted_index);
+    assert_eq!(restarted.emotion_training, stored);
+}
+
+#[test]
+fn emotion_listening_mode_is_local_and_accepts_dictation() {
+    use crate::emotion_quiz::EmotionQuizMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve_with(|_| None, dir.path());
+    let installed = paths.packs_dir.join("emotions");
+    fs::create_dir_all(installed.join("audio")).unwrap();
+    fs::write(installed.join("audio/happy.ogg"), b"OggS test fixture").unwrap();
+    fs::write(
+        installed.join("deck.json"),
+        r#"{"id":"emotions","name":"Emotion fixture","mode":"emotion_quiz","system_prompt":"sys","user_prompt":"{word} {meaning}","items":[{"prompt":"happy","canonical_name":"feeling pleasure","phonetic":"/ˈhæpi/","audio":"audio/happy.ogg"}]}"#,
+    )
+    .unwrap();
+    let mut app = PracticeApp::new(paths.clone()).unwrap();
+    let index = app
+        .decks
+        .iter()
+        .position(|deck| deck.id == "emotions")
+        .unwrap();
+    app.navigate(Page::Practice(index));
+    app.set_emotion_mode(EmotionQuizMode::Listening);
+    app.next_question();
+    assert!(!app.is_judging, "listening mode must not call the model");
+    let question = app.emotion_question().unwrap();
+    assert!(question.listening);
+    assert_eq!(question.answer.as_deref(), Some("happy"));
+    assert!(question
+        .phonetic
+        .as_deref()
+        .is_some_and(|value| value.contains("hæpi")));
+
+    app.answer_input = "  Happy ".to_owned();
+    app.submit_emotion_dictation();
+    assert!(app.current_answered);
+    assert_eq!(app.feedback_kind, FeedbackKind::Correct);
+
+    app.next_question();
+    app.submit_emotion_dont_know();
+    assert!(app.current_answered);
+    assert_eq!(app.feedback_kind, FeedbackKind::Incorrect);
+    assert!(app.feedback_text.contains("happy"));
+}
+
+#[test]
+fn emotion_learn_mode_uses_current_group_without_model_request() {
+    use crate::emotion_quiz::EmotionQuizMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve_with(|_| None, dir.path());
+    let installed = paths.packs_dir.join("emotions");
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(
+        installed.join("deck.json"),
+        r#"{"id":"emotions","name":"Emotion fixture","mode":"emotion_quiz","system_prompt":"sys","user_prompt":"{word} {meaning}","items":[{"prompt":"happy","canonical_name":"happy","phonetic":"/ˈhæpi/"},{"prompt":"sad","canonical_name":"sad"},{"prompt":"angry","canonical_name":"angry"}]}"#,
+    )
+    .unwrap();
+    let mut app = PracticeApp::new(paths).unwrap();
+    let index = app
+        .decks
+        .iter()
+        .position(|deck| deck.id == "emotions")
+        .unwrap();
+    app.navigate(Page::Practice(index));
+    let (finish, wait) = mpsc::channel();
+    app.start_model_request("pending", None, move || {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        PracticeResult::WorkerError
+    });
+    assert!(app.is_judging);
+    app.set_emotion_mode(EmotionQuizMode::Learn);
+    assert!(!app.is_judging);
+    finish.send(()).unwrap();
+    let message = app.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    app.tx.send(message).unwrap();
+    app.poll_judgements();
+    assert!(app.emotion_question().is_none());
+    assert_eq!(app.feedback_kind, FeedbackKind::Neutral);
+    app.next_question();
+    assert!(!app.is_judging, "learn mode must not call the model");
+    assert!(app.emotion_question().is_none());
+
+    app.set_emotion_group_size(index, 2);
+    assert_eq!(app.emotion_learn_items(index).len(), 2);
+    app.jump_emotion_group(index, 1);
+    let items = app.emotion_learn_items(index);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].prompt, app.emotion_training.groups[1][0]);
+    let happy = app.decks[index]
+        .items
+        .iter()
+        .find(|item| item.prompt == "happy")
+        .unwrap();
+    assert_eq!(happy.phonetic.as_deref(), Some("/ˈhæpi/"));
 }
 
 #[test]

@@ -12,6 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::config::ensure_schema;
 use crate::decks::{PracticeItem, DEFAULT_DECK_ID};
+use crate::emotion_quiz::{EmotionGroupState, EmotionTrainingMode};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AttemptRecord {
@@ -394,6 +395,83 @@ pub fn load_all_user_biases_for_deck(
         }
     }
     Ok(out)
+}
+
+/// Removes every practice attempt, user tendency, and selection state for `deck_id`.
+pub fn delete_deck_data(database_path: &Path, deck_id: &str) -> Result<()> {
+    let mut conn = open_db(database_path)?;
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM attempts WHERE deck_id = ?1", params![deck_id])?;
+    tx.execute("DELETE FROM user_bias WHERE deck_id = ?1", params![deck_id])?;
+    tx.execute(
+        "DELETE FROM deck_item_selection WHERE deck_id = ?1",
+        params![deck_id],
+    )?;
+    tx.execute(
+        "DELETE FROM emotion_group_state WHERE deck_id = ?1",
+        params![deck_id],
+    )?;
+    tx.commit().context("删除练习记录失败")?;
+    Ok(())
+}
+
+pub fn load_emotion_group_state(
+    database_path: &Path,
+    deck_id: &str,
+) -> Result<Option<EmotionGroupState>> {
+    let conn = open_db(database_path)?;
+    let row = conn
+        .query_row(
+            "SELECT mode, group_size, groups, current_group
+             FROM emotion_group_state WHERE deck_id = ?1",
+            params![deck_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((mode, group_size, groups, current_group)) = row else {
+        return Ok(None);
+    };
+    let groups: Vec<Vec<String>> = serde_json::from_str(&groups).unwrap_or_default();
+    Ok(Some(EmotionGroupState {
+        mode: EmotionTrainingMode::from_db(&mode),
+        group_size: usize::try_from(group_size).unwrap_or(20).max(1),
+        groups,
+        current_group: usize::try_from(current_group).unwrap_or(0),
+    }))
+}
+
+pub fn save_emotion_group_state(
+    database_path: &Path,
+    deck_id: &str,
+    state: &EmotionGroupState,
+) -> Result<()> {
+    let conn = open_db(database_path)?;
+    let groups = serde_json::to_string(&state.groups)?;
+    conn.execute(
+        "INSERT INTO emotion_group_state(deck_id, mode, group_size, groups, current_group)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(deck_id) DO UPDATE SET
+             mode = excluded.mode,
+             group_size = excluded.group_size,
+             groups = excluded.groups,
+             current_group = excluded.current_group",
+        params![
+            deck_id,
+            state.mode.as_str(),
+            i64::try_from(state.group_size).unwrap_or(20),
+            groups,
+            i64::try_from(state.current_group).unwrap_or(0)
+        ],
+    )
+    .context("保存情绪词分组失败")?;
+    Ok(())
 }
 
 /// Loads stored symbol selection map (`symbol -> selected`) for `deck_id`.

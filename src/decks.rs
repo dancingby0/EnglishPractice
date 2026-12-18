@@ -16,6 +16,8 @@ pub enum DeckMode {
     SingleSymbol,
     MathExpression,
     EmotionQuiz,
+    GroupedVocabulary,
+    ChineseToEnglish,
     ImageVocabulary,
 }
 
@@ -116,8 +118,17 @@ pub struct DeckItem {
     pub canonical_name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Other stable item IDs that must never act as distractors for this word.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_with: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// IPA phonetic transcription, e.g. `/ˈhæpi/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phonetic: Option<String>,
+    /// Relative path to an OGG pronunciation recording inside the deck package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<DeckImage>,
     #[serde(skip)]
@@ -134,7 +145,10 @@ impl PartialEq for DeckItem {
             && self.reference_answers == other.reference_answers
             && self.canonical_name == other.canonical_name
             && self.aliases == other.aliases
+            && self.ambiguous_with == other.ambiguous_with
             && self.hint == other.hint
+            && self.phonetic == other.phonetic
+            && self.audio == other.audio
             && self.image == other.image
     }
 }
@@ -142,6 +156,51 @@ impl PartialEq for DeckItem {
 impl Eq for DeckItem {}
 
 impl DeckItem {
+    pub(crate) fn runtime(
+        prompt: String,
+        category: String,
+        canonical_name: String,
+        reference_answers: Vec<String>,
+    ) -> Self {
+        let compiled_regexes = reference_answers
+            .iter()
+            .filter_map(|pattern| compile_full_match_regex(pattern).ok())
+            .collect();
+        Self {
+            prompt,
+            display_label: String::new(),
+            category,
+            latex: String::new(),
+            default_selected: true,
+            reference_answers,
+            canonical_name,
+            aliases: Vec::new(),
+            ambiguous_with: Vec::new(),
+            hint: None,
+            phonetic: None,
+            audio: None,
+            image: None,
+            compiled_regexes,
+        }
+    }
+
+    pub(crate) fn add_runtime_answer(&mut self, answer: &str) {
+        if self.canonical_name.eq_ignore_ascii_case(answer)
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(answer))
+        {
+            return;
+        }
+        let pattern = format!("(?i){}", regex::escape(answer));
+        if let Ok(re) = compile_full_match_regex(&pattern) {
+            self.compiled_regexes.push(re);
+        }
+        self.aliases.push(answer.to_owned());
+        self.reference_answers.push(pattern);
+    }
+
     /// Checks whether `user_answer` (after trimming and collapsing consecutive whitespace)
     /// matches any regex in `reference_answers` across the entire answer string.
     /// Returns the matched regex pattern string on the first hit.
@@ -268,6 +327,9 @@ pub struct DeckDefinition {
     pub system_prompt_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_prompt_file: Option<String>,
+    /// Optional JSON map from emotion-quiz mode keys to per-mode requirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements_file: Option<String>,
     pub items: Vec<DeckItem>,
 }
 
@@ -291,7 +353,7 @@ pub struct DeckCatalogLoad {
     pub warnings: Vec<String>,
 }
 
-fn read_relative_prompt_file(
+pub(crate) fn read_relative_prompt_file(
     base_dir: &Path,
     rel_path: &str,
     deck_id: &str,
@@ -423,6 +485,24 @@ pub fn parse_deck_json(raw: &str, origin: &Path) -> Result<DeckDefinition> {
         };
     }
 
+    if deck.mode == DeckMode::GroupedVocabulary {
+        anyhow::ensure!(
+            !deck.system_prompt.is_empty() && !deck.user_prompt.is_empty(),
+            "分组词汇 `{}` 缺少出题提示词",
+            deck.id
+        );
+        anyhow::ensure!(
+            deck.items
+                .iter()
+                .all(|item| !item.category.trim().is_empty()
+                    && item
+                        .hint
+                        .as_ref()
+                        .is_some_and(|hint| !hint.trim().is_empty())),
+            "分组词汇的每个词必须填写 category 和 hint（词义）"
+        );
+    }
+
     let mut seen_prompts = HashSet::new();
     let mut sanitized_items = Vec::with_capacity(deck.items.len());
     for (idx, mut item) in deck.items.into_iter().enumerate() {
@@ -523,6 +603,14 @@ pub fn parse_deck_json(raw: &str, origin: &Path) -> Result<DeckDefinition> {
             canonical_trimmed
         };
         item.aliases = cleaned_aliases;
+        item.phonetic = item
+            .phonetic
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        item.audio = item
+            .audio
+            .map(|value| value.trim().replace('\\', "/"))
+            .filter(|value| !value.is_empty());
         item.compiled_regexes = compiled;
         sanitized_items.push(item);
     }
@@ -535,6 +623,52 @@ pub fn parse_deck_json(raw: &str, origin: &Path) -> Result<DeckDefinition> {
         );
     }
 
+    if deck.mode == DeckMode::GroupedVocabulary {
+        let mut groups = std::collections::BTreeMap::<&str, Vec<&DeckItem>>::new();
+        for item in &sanitized_items {
+            groups.entry(&item.category).or_default().push(item);
+        }
+        for item in &sanitized_items {
+            for id in &item.ambiguous_with {
+                anyhow::ensure!(
+                    id != &item.prompt && sanitized_items.iter().any(|other| &other.prompt == id),
+                    "ambiguous_with 必须引用其他有效词条：{id}"
+                );
+            }
+            anyhow::ensure!(
+                sanitized_items
+                    .iter()
+                    .filter(|other| crate::grouped_vocabulary::can_contrast(item, other))
+                    .count()
+                    >= 3,
+                "词条 {} 缺少三个可用的错误选项",
+                item.prompt
+            );
+        }
+        for (category, items) in groups {
+            anyhow::ensure!(
+                (2..=30).contains(&items.len()),
+                "分组 `{category}` 必须包含 2–30 个词"
+            );
+            for item in &items {
+                anyhow::ensure!(
+                    item.matches_answer(&item.canonical_name).is_some(),
+                    "词条 {} 的 canonical_name 必须匹配参考答案",
+                    item.prompt
+                );
+                for other in &items {
+                    if item.prompt != other.prompt {
+                        anyhow::ensure!(
+                            std::iter::once(&other.canonical_name)
+                                .chain(&other.aliases)
+                                .all(|answer| item.matches_answer(answer).is_none()),
+                            "分组 `{category}` 中的词条答案不能重叠"
+                        );
+                    }
+                }
+            }
+        }
+    }
     deck.items = sanitized_items;
     Ok(deck)
 }
@@ -546,6 +680,15 @@ pub(crate) fn read_deck(path: &Path, asset_root: &Path) -> Result<DeckDefinition
     deck.asset_root = asset_root.to_path_buf();
     for image in deck.items.iter().filter_map(|item| item.image.as_ref()) {
         deck.asset_path(&image.path)?;
+    }
+    for audio in deck.items.iter().filter_map(|item| item.audio.as_ref()) {
+        let path = deck.asset_path(Path::new(audio))?;
+        anyhow::ensure!(
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ogg")),
+            "发音文件必须是 OGG：{audio}"
+        );
     }
     Ok(deck)
 }

@@ -829,7 +829,12 @@ fn math_practice_generates_renders_grades_and_records_only_current_targets() {
     const DECK: &str = "math_expressions";
     let dir = TempDir::new().unwrap();
     let paths = make_isolated_paths(&dir);
-    assert!(PracticeApp::new(paths.clone()).unwrap().decks().is_empty());
+    let initial_decks = PracticeApp::new(paths.clone()).unwrap().decks().to_vec();
+    assert_eq!(initial_decks.len(), 1);
+    assert_eq!(
+        initial_decks[0].id,
+        english_practice::chinese_english::PARENT_DECK_ID
+    );
     install_fixture_with_files(
         &paths,
         &math_fixture(),
@@ -1069,10 +1074,22 @@ fn emotion_modes_generate_once_and_grade_shuffled_choices_locally() {
 
     let dir = TempDir::new().unwrap();
     let paths = make_isolated_paths(&dir);
+    let requirements = serde_json::json!({
+        "situation": {"mode": "情境练习", "instruction": "写一个具体情境", "remark": "只返回 JSON"},
+        "reverse_situation": {"mode": "反向情境练习", "instruction": "写四个具体情境", "remark": "只返回 JSON"},
+        "definition": {"mode": "定义练习", "instruction": "写一个定义问题", "remark": "只返回 JSON"},
+        "reverse_definition": {"mode": "反向定义练习", "instruction": "写四个定义", "remark": "只返回 JSON"}
+    })
+    .to_string();
     let fixture = serde_json::json!({"id":"emotions","name":"Emotion fixture","mode":"emotion_quiz",
-        "system_prompt":"Write a question", "user_prompt":"目标情绪词：{word}\n题型：{mode}",
+        "system_prompt":"Write a question", "user_prompt":"目标情绪词：{word}\n题型：{mode}\n要求：{instruction}\n备注：{remark}",
+        "requirements_file":"requirements.json",
         "items":(["annoyed","proud","sad","confused","excited"].map(|word| serde_json::json!({"prompt":word,"canonical_name":word})))});
-    install_fixture(&paths, &fixture.to_string());
+    install_fixture_with_files(
+        &paths,
+        &fixture.to_string(),
+        &[("requirements.json", requirements.as_bytes())],
+    );
     let mut app = PracticeApp::new(paths.clone()).unwrap();
     let index = app
         .decks()
@@ -1105,7 +1122,19 @@ fn emotion_modes_generate_once_and_grade_shuffled_choices_locally() {
             let (_, body) = request.split_once("\r\n\r\n").unwrap();
             let body: serde_json::Value = serde_json::from_str(body).unwrap();
             let prompt = body["messages"][1]["content"].as_str().unwrap();
-            assert!(prompt.contains(&format!("题型：{}", mode.label())));
+            assert!(prompt.contains("题型："));
+            assert!(prompt.contains("要求："));
+            assert!(prompt.contains("备注：只返回 JSON"));
+            assert!(!prompt.contains("{instruction}"));
+            assert!(!prompt.contains("{remark}"));
+            let expected_mode = match mode {
+                EmotionQuizMode::Situation => "情境练习",
+                EmotionQuizMode::ReverseSituation => "反向情境练习",
+                EmotionQuizMode::Definition => "定义练习",
+                EmotionQuizMode::ReverseDefinition => "反向定义练习",
+                _ => unreachable!(),
+            };
+            assert!(prompt.contains(&format!("题型：{expected_mode}")));
             let target = prompt
                 .lines()
                 .next()
@@ -1137,6 +1166,11 @@ fn emotion_modes_generate_once_and_grade_shuffled_choices_locally() {
                     "A reaction to uncertain news.",
                     ["Needing sleep.", "Lacking interest.", "Feeling at ease."],
                 ),
+                EmotionQuizMode::Listening => unreachable!("listening mode is local"),
+                EmotionQuizMode::Learn => unreachable!("learn mode is local"),
+                EmotionQuizMode::WriteDefinition | EmotionQuizMode::ContextSentence => {
+                    unreachable!("writing modes do not generate choices")
+                }
             };
             let response =
                 serde_json::json!({"stem": stem, "correct": correct, "distractors": distractors});
@@ -1155,7 +1189,7 @@ fn emotion_modes_generate_once_and_grade_shuffled_choices_locally() {
         .to_string(),
     )
     .unwrap();
-    for (step, mode) in EmotionQuizMode::ALL.into_iter().enumerate() {
+    for mode in EmotionQuizMode::ALL.into_iter() {
         app.set_emotion_mode(mode);
         app.next_question();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1171,6 +1205,11 @@ fn emotion_modes_generate_once_and_grade_shuffled_choices_locally() {
             EmotionQuizMode::Situation | EmotionQuizMode::Definition => word.as_str(),
             EmotionQuizMode::ReverseSituation => "Ari receives unexpected news.",
             EmotionQuizMode::ReverseDefinition => "A reaction to uncertain news.",
+            EmotionQuizMode::Listening => unreachable!("listening mode is local"),
+            EmotionQuizMode::Learn => unreachable!("learn mode is local"),
+            EmotionQuizMode::WriteDefinition | EmotionQuizMode::ContextSentence => {
+                unreachable!("writing modes do not generate choices")
+            }
         };
         assert_eq!(question.options[question.correct_index], expected);
         if matches!(
@@ -1180,26 +1219,18 @@ fn emotion_modes_generate_once_and_grade_shuffled_choices_locally() {
             assert!(question.stem.contains(&word));
             assert_ne!(question.stem, "Ignore this stem");
         }
-        let correct = step % 2 == 0;
-        let choice = (question.correct_index + usize::from(!correct)) % 4;
+        let choice = question.correct_index;
         app.submit_emotion_choice(4);
         assert!(!app.current_answered);
         app.submit_emotion_choice(choice);
         assert!(app.current_answered);
         assert!(!app.is_judging);
-        assert_eq!(
-            app.feedback_kind,
-            if correct {
-                FeedbackKind::Correct
-            } else {
-                FeedbackKind::Incorrect
-            }
-        );
+        assert_eq!(app.feedback_kind, FeedbackKind::Correct);
         app.submit_emotion_choice(choice);
         let attempts =
             get_recent_attempts_for_deck(&paths.database_path, "emotions", &word, 10).unwrap();
         assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0].correct, correct);
+        assert!(attempts[0].correct);
     }
     assert_eq!(
         load_deck_personal_stats(&paths.database_path, "emotions")
@@ -1207,6 +1238,157 @@ fn emotion_modes_generate_once_and_grade_shuffled_choices_locally() {
             .total_attempts,
         4
     );
+    server.join().unwrap();
+}
+
+#[test]
+fn wrong_emotion_choice_is_reviewed_by_model_without_leaking_answers() {
+    use english_practice::emotion_quiz::EmotionQuizMode;
+    use english_practice::history::get_recent_attempts_for_deck;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new().unwrap();
+    let paths = make_isolated_paths(&dir);
+    let requirements = serde_json::json!({
+        "situation": {
+            "mode": "情境练习",
+            "instruction": "写一个具体情境",
+            "remark": "只返回 JSON"
+        }
+    })
+    .to_string();
+    let fixture = serde_json::json!({
+        "id":"emotions", "name":"Emotion fixture", "mode":"emotion_quiz",
+        "system_prompt":"Write a question",
+        "user_prompt":"目标情绪词：{word}\n题型：{mode}\n要求：{instruction}\n备注：{remark}",
+        "requirements_file":"requirements.json",
+        "items":[{"prompt":"happy","canonical_name":"happy"}]
+    });
+    install_fixture_with_files(
+        &paths,
+        &fixture.to_string(),
+        &[("requirements.json", requirements.as_bytes())],
+    );
+    let mut app = PracticeApp::new(paths.clone()).unwrap();
+    let index = app
+        .decks()
+        .iter()
+        .position(|deck| deck.id == "emotions")
+        .unwrap();
+    app.navigate(Page::Practice(index));
+    app.set_emotion_mode(EmotionQuizMode::Situation);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = thread::spawn(move || {
+        for round in 0..2 {
+            for purpose in ["question", "judge"] {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("emotion request {round}/{purpose}: {error}"),
+                    }
+                };
+                let request = read_full_http_request(&mut stream);
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                let user = body["messages"][1]["content"].as_str().unwrap();
+                let response = if purpose == "question" {
+                    assert!(user.contains("目标情绪词：happy"));
+                    serde_json::json!({
+                        "stem": "Ari reacts to an unexpected event. How does Ari feel?",
+                        "correct": "happy",
+                        "distractors": ["sleepy", "bored", "calm"]
+                    })
+                    .to_string()
+                } else {
+                    assert_eq!(body["messages"][0]["content"], "你是英语情绪词判断器。");
+                    assert!(user
+                        .contains("题面：Ari reacts to an unexpected event. How does Ari feel?"));
+                    let answer = user
+                        .lines()
+                        .find_map(|line| line.strip_prefix("用户答案："))
+                        .unwrap();
+                    assert!(["sleepy", "bored", "calm"].contains(&answer));
+                    assert!(
+                        !user.contains("happy"),
+                        "judge prompt leaked the target answer"
+                    );
+                    let matches = ["sleepy", "bored", "calm"]
+                        .iter()
+                        .filter(|option| user.contains(**option))
+                        .count();
+                    assert_eq!(
+                        matches, 1,
+                        "judge prompt should contain only the chosen answer"
+                    );
+                    if round == 0 {
+                        serde_json::json!({
+                            "correct": false,
+                            "reason": "该情境不匹配所选答案。"
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({"correct": true, "reason": ""}).to_string()
+                    }
+                };
+                let body = serde_json::json!({"choices": [{"message": {"content": response}}]})
+                    .to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+    });
+    fs::write(
+        &paths.config_path,
+        serde_json::json!({
+            "base_url": format!("http://{address}/v1"), "api_key": "mock-emotion-key",
+            "model": "emotion-test", "timeout_seconds": 3
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for round in 0..2 {
+        app.next_question();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.is_judging && Instant::now() < deadline {
+            app.poll_judgements();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let question = app
+            .emotion_question()
+            .unwrap_or_else(|| panic!("{}", app.feedback_text));
+        let choice = (question.correct_index + 1) % 4;
+        let selected = question.options[choice].clone();
+        assert_ne!(selected, "happy");
+        app.submit_emotion_choice(choice);
+        assert!(app.current_answered);
+        assert!(app.is_judging);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.is_judging && Instant::now() < deadline {
+            app.poll_judgements();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let attempts =
+            get_recent_attempts_for_deck(&paths.database_path, "emotions", "happy", 10).unwrap();
+        if round == 0 {
+            assert_eq!(app.feedback_kind, FeedbackKind::Incorrect);
+            assert_eq!(app.feedback_text, "该情境不匹配所选答案。");
+            assert!(!attempts[0].correct);
+        } else {
+            assert_eq!(app.feedback_kind, FeedbackKind::Correct);
+            assert!(attempts[0].correct);
+            assert_eq!(app.emotion_question().unwrap().correct_index, choice);
+        }
+    }
     server.join().unwrap();
 }
 

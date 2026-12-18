@@ -20,7 +20,14 @@ use crate::ai_judge::{
 };
 use crate::config::{initialize_files, load_config, AppConfig, RuntimePaths};
 use crate::decks::{load_catalog, DeckDefinition, DeckItem, DeckMode};
-use crate::emotion_quiz::{generate_emotion_question, EmotionQuestion, EmotionQuizMode};
+use crate::emotion_quiz::{
+    build_emotion_groups, cambridge_dictionary_url, emotion_groups_valid,
+    generate_emotion_question, generate_emotion_scenario, judge_emotion_answer,
+    judge_emotion_definition, judge_emotion_sentence, EmotionGroupState, EmotionJudgement,
+    EmotionQuestion, EmotionQuizMode, EmotionScenario, EmotionTrainingMode,
+};
+use crate::grouped_vocabulary::{generate_grouped_round, GroupedQuizMode, GroupedRound};
+mod grouped;
 use crate::history::{
     compute_deck_mastery_score, get_user_bias_for_deck, load_all_user_biases_for_deck,
     load_deck_personal_stats, load_deck_selection_map, record_attempt_for_deck,
@@ -49,6 +56,7 @@ pub enum Page {
     Stats,
     Mastery(usize),
     Practice(usize),
+    ChineseEnglishSelect,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +108,27 @@ enum PracticeResult {
         outcome: Result<JudgeOutcome, String>,
     },
     EmotionQuestion(Result<EmotionQuestion, String>),
+    EmotionJudgement {
+        deck_id: String,
+        word: String,
+        choice: usize,
+        answer: String,
+        outcome: Result<EmotionJudgement, String>,
+    },
+    EmotionDefinitionJudgement {
+        deck_id: String,
+        word: String,
+        answer: String,
+        outcome: Result<EmotionJudgement, String>,
+    },
+    EmotionScenario(Result<EmotionScenario, String>),
+    EmotionSentenceJudgement {
+        deck_id: String,
+        word: String,
+        answer: String,
+        outcome: Result<EmotionJudgement, String>,
+    },
+    GroupedRound(Result<GroupedRound, String>),
     MathQuestion(Result<(String, RenderedLatexFormula), String>),
     MathGrade {
         answer: String,
@@ -122,9 +151,16 @@ pub struct PracticeApp {
     pub paths: RuntimePaths,
     pub config: AppConfig,
     pub current_symbol: Option<String>,
+    grouped_mode: GroupedQuizMode,
+    grouped_round: Option<GroupedRound>,
+    grouped_category: String,
     emotion_mode: EmotionQuizMode,
+    emotion_training: EmotionGroupState,
+    emotion_training_deck: Option<String>,
     emotion_question: Option<EmotionQuestion>,
+    emotion_scenario: Option<EmotionScenario>,
     emotion_choice: Option<usize>,
+    emotion_dont_know: bool,
     picture: Option<egui::TextureHandle>,
     browse_pictures: HashMap<PathBuf, Option<egui::TextureHandle>>,
     current_math_latex: Option<String>,
@@ -139,9 +175,13 @@ pub struct PracticeApp {
     page: Page,
     decks: Vec<DeckDefinition>,
     resource_warnings: Vec<String>,
+    chinese_english_source: PathBuf,
+    chinese_english_error: Option<String>,
+    chinese_english_generated: HashSet<String>,
     import_result: Option<Result<String, String>>,
     import_rx: Option<Receiver<ImportWorkerMessage>>,
     pending_import: Option<PendingImportBatch>,
+    pending_delete: Option<String>,
     stats: Vec<anyhow::Result<crate::history::DeckPersonalStats>>,
     mastery: MasteryOverview,
     mastery_rows: Vec<crate::scheduler::SymbolMasteryRow>,
@@ -172,14 +212,22 @@ impl PracticeApp {
             Err(e) => (AppConfig::default(), Some(format!("{e:#}"))),
         };
         let (tx, rx) = mpsc::channel();
-        let catalog = load_catalog(&paths.packs_dir, Some(&paths.resources_dir));
+        let mut catalog = load_catalog(&paths.packs_dir, Some(&paths.resources_dir));
+        catalog.decks.push(crate::chinese_english::parent_deck());
         let mut app = Self {
             paths,
             config,
             current_symbol: None,
+            grouped_mode: GroupedQuizMode::default(),
+            grouped_round: None,
+            grouped_category: String::new(),
             emotion_mode: EmotionQuizMode::default(),
+            emotion_training: EmotionGroupState::default(),
+            emotion_training_deck: None,
             emotion_question: None,
+            emotion_scenario: None,
             emotion_choice: None,
+            emotion_dont_know: false,
             picture: None,
             browse_pictures: HashMap::new(),
             current_math_latex: None,
@@ -194,9 +242,13 @@ impl PracticeApp {
             page: Page::Home,
             decks: catalog.decks,
             resource_warnings: catalog.warnings,
+            chinese_english_source: crate::chinese_english::source_dir(),
+            chinese_english_error: None,
+            chinese_english_generated: HashSet::new(),
             import_result: None,
             import_rx: None,
             pending_import: None,
+            pending_delete: None,
             stats: Vec::new(),
             mastery: MasteryOverview::default(),
             mastery_rows: Vec::new(),
@@ -230,7 +282,7 @@ impl PracticeApp {
         pending_message: &str,
         ctx: Option<egui::Context>,
         run: impl FnOnce() -> PracticeResult + Send + 'static,
-    ) {
+    ) -> bool {
         let limit = self.config.max_concurrent_model_requests;
         if self.in_flight.len() >= limit {
             self.feedback_kind = FeedbackKind::Error;
@@ -239,7 +291,7 @@ impl PracticeApp {
                 self.in_flight.len()
             );
             self.focus_answer_next_frame = true;
-            return;
+            return false;
         }
 
         self.request_counter = self.request_counter.wrapping_add(1);
@@ -259,10 +311,12 @@ impl PracticeApp {
                 self.is_judging = true;
                 self.feedback_kind = FeedbackKind::Pending;
                 self.feedback_text = pending_message.into();
+                true
             }
             Err(err) => {
                 self.feedback_kind = FeedbackKind::Error;
                 self.feedback_text = format!("无法启动后台模型请求：{err}");
+                false
             }
         }
     }
@@ -277,19 +331,32 @@ impl PracticeApp {
 
     fn export_pack(&mut self, index: usize, destination: PathBuf) {
         let deck = self.decks[index].clone();
+        let generated = self.chinese_english_generated.contains(&deck.id);
         let (tx, rx) = mpsc::channel();
         self.import_result = None;
         self.import_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = crate::packs::export_pack(&deck, &destination)
-                .map(|_| format!("已导出：{}", destination.display()))
-                .map_err(|err| format!("{err:#}"));
+            let result = if generated {
+                crate::packs::export_pack_definition(&deck, &destination)
+            } else {
+                crate::packs::export_pack(&deck, &destination)
+            }
+            .map(|_| format!("已导出：{}", destination.display()))
+            .map_err(|err| format!("{err:#}"));
             let _ = tx.send(ImportWorkerMessage::Finished(result));
         });
     }
 
     fn choose_export_destination(&mut self, index: usize) {
         let deck = &self.decks[index];
+        let file_stem = if self.chinese_english_generated.contains(&deck.id) {
+            deck.name
+                .chars()
+                .map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch })
+                .collect()
+        } else {
+            deck.id.clone()
+        };
         let default_dir = self
             .paths
             .resources_dir
@@ -298,12 +365,94 @@ impl PracticeApp {
             .join("deck-packs");
         if let Some(path) = rfd::FileDialog::new()
             .set_directory(&default_dir)
-            .set_file_name(format!("{}.zip", deck.id))
+            .set_file_name(format!("{file_stem}.zip"))
             .add_filter("词组包", &["zip"])
             .save_file()
         {
             self.export_pack(index, path);
         }
+    }
+
+    fn delete_deck(&mut self, deck_id: &str) {
+        self.pending_delete = None;
+        let Some(index) = self.decks.iter().position(|deck| deck.id == deck_id) else {
+            return;
+        };
+        let deck = self.decks[index].clone();
+        if deck.id == crate::chinese_english::PARENT_DECK_ID {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = "内置练习组不能删除。".into();
+            return;
+        }
+        if let Err(error) = crate::history::delete_deck_data(&self.paths.database_path, &deck.id) {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = format!("删除练习记录失败：{error:#}");
+            return;
+        }
+        if let Err(error) =
+            crate::packs::uninstall_pack(&deck, &self.paths.packs_dir, &self.paths.resources_dir)
+        {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = format!("删除词组包失败：{error:#}");
+            return;
+        }
+        self.decks.remove(index);
+        self.chinese_english_generated.remove(&deck.id);
+        if self.emotion_training_deck.as_deref() == Some(deck.id.as_str()) {
+            self.emotion_training = EmotionGroupState::default();
+            self.emotion_training_deck = None;
+        }
+        self.browse_pictures.clear();
+        self.navigate(Page::Home);
+        self.feedback_kind = FeedbackKind::Neutral;
+        self.feedback_text = format!("已删除：{}", deck.name);
+    }
+
+    fn render_delete_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(deck_id) = self.pending_delete.clone() else {
+            return;
+        };
+        let Some(deck) = self.decks.iter().find(|deck| deck.id == deck_id) else {
+            self.pending_delete = None;
+            return;
+        };
+        let name = deck.name.clone();
+        let mut decision = None;
+        egui::Window::new("删除练习组")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!("删除“{name}”及该组的全部练习记录？"));
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        decision = Some(false);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("删除").color(Color32::WHITE))
+                                .fill(Color32::from_rgb(220, 38, 38)),
+                        )
+                        .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                });
+            });
+        match decision {
+            Some(true) => self.delete_deck(&deck_id),
+            Some(false) => self.pending_delete = None,
+            None => {}
+        }
+    }
+
+    fn refresh_catalog_from_disk(&mut self) {
+        let catalog = load_catalog(&self.paths.packs_dir, Some(&self.paths.resources_dir));
+        self.decks = catalog.decks;
+        self.decks.push(crate::chinese_english::parent_deck());
+        self.chinese_english_generated.clear();
+        self.emotion_training = EmotionGroupState::default();
+        self.emotion_training_deck = None;
+        self.resource_warnings = catalog.warnings;
     }
 
     fn inspect_import_batch(&mut self, archives: Vec<PathBuf>) {
@@ -428,11 +577,8 @@ impl PracticeApp {
                     .as_ref()
                     .is_ok_and(|report| report.contains("已导入："))
                 {
+                    self.refresh_catalog_from_disk();
                     self.navigate(Page::Home);
-                    let catalog =
-                        load_catalog(&self.paths.packs_dir, Some(&self.paths.resources_dir));
-                    self.decks = catalog.decks;
-                    self.resource_warnings = catalog.warnings;
                 }
                 self.import_result = Some(result);
             }
@@ -509,6 +655,9 @@ impl PracticeApp {
         {
             return;
         }
+        if page == Page::ChineseEnglishSelect {
+            self.reload_chinese_english_categories();
+        }
         self.page = page;
         self.active_request_id = None;
         self.is_judging = false;
@@ -522,18 +671,26 @@ impl PracticeApp {
         self.last_judgement = None;
         self.last_math_judgement = None;
         self.clear_math_question();
+        self.grouped_round = None;
+        self.grouped_category.clear();
         self.emotion_question = None;
+        self.emotion_scenario = None;
         self.emotion_choice = None;
+        self.emotion_dont_know = false;
         self.feedback_text.clear();
         self.feedback_kind = FeedbackKind::Neutral;
         match page {
             Page::Practice(index) if self.decks[index].is_math_expression() => {
                 self.load_math_selection(index);
             }
+            Page::Practice(index) if self.decks[index].mode == DeckMode::EmotionQuiz => {
+                self.emotion_training_deck = None;
+                self.ensure_emotion_group_state(index);
+            }
             Page::Practice(index)
                 if matches!(
                     self.decks[index].mode,
-                    DeckMode::SingleSymbol | DeckMode::ImageVocabulary
+                    DeckMode::SingleSymbol | DeckMode::ImageVocabulary | DeckMode::ChineseToEnglish
                 ) =>
             {
                 self.next_question()
@@ -550,6 +707,26 @@ impl PracticeApp {
                     .collect();
             }
             _ => {}
+        }
+    }
+
+    fn reload_chinese_english_categories(&mut self) {
+        let generated = std::mem::take(&mut self.chinese_english_generated);
+        self.decks.retain(|deck| !generated.contains(&deck.id));
+        match crate::chinese_english::load_categories(&self.chinese_english_source) {
+            Ok(categories) => {
+                for category in categories {
+                    if self.decks.iter().any(|deck| deck.id == category.id) {
+                        continue;
+                    }
+                    self.chinese_english_generated.insert(category.id.clone());
+                    self.decks.push(category);
+                }
+                self.chinese_english_error = None;
+            }
+            Err(error) => {
+                self.chinese_english_error = Some(format!("{error:#}"));
+            }
         }
     }
 
@@ -648,12 +825,17 @@ impl PracticeApp {
         let Page::Practice(index) = self.page else {
             return;
         };
-        let cfg_err = match load_config(&self.paths.config_path) {
-            Ok(fresh_cfg) => {
-                self.config = fresh_cfg;
-                None
+        let offline_mode = self.decks[index].mode == DeckMode::ChineseToEnglish;
+        let cfg_err = if offline_mode {
+            None
+        } else {
+            match load_config(&self.paths.config_path) {
+                Ok(fresh_cfg) => {
+                    self.config = fresh_cfg;
+                    None
+                }
+                Err(e) => Some(format!("{e:#}")),
             }
-            Err(e) => Some(format!("{e:#}")),
         };
         let exclude = if self.current_answered {
             None
@@ -673,11 +855,15 @@ impl PracticeApp {
                 self.next_math_question(index);
                 return;
             }
+            DeckMode::GroupedVocabulary => {
+                self.next_grouped_question(index);
+                return;
+            }
             DeckMode::EmotionQuiz => {
                 self.next_emotion_question(index);
                 return;
             }
-            DeckMode::SingleSymbol | DeckMode::ImageVocabulary => {}
+            DeckMode::SingleSymbol | DeckMode::ImageVocabulary | DeckMode::ChineseToEnglish => {}
         }
         match choose_deck_item_excluding_from_db(
             &self.paths.database_path,
@@ -717,6 +903,13 @@ impl PracticeApp {
     pub fn submit_current(&mut self, ctx: Option<egui::Context>) {
         if self
             .active_deck()
+            .is_some_and(|deck| deck.mode == DeckMode::GroupedVocabulary)
+        {
+            self.submit_grouped_answer();
+            return;
+        }
+        if self
+            .active_deck()
             .is_some_and(DeckDefinition::is_math_expression)
         {
             self.submit_math(ctx);
@@ -737,6 +930,9 @@ impl PracticeApp {
         let is_picture = self
             .active_deck()
             .is_some_and(|deck| deck.mode == DeckMode::ImageVocabulary);
+        let is_chinese_english = self
+            .active_deck()
+            .is_some_and(|deck| deck.mode == DeckMode::ChineseToEnglish);
         let trimmed = self.answer_input.trim().to_string();
         if trimmed.is_empty() {
             self.feedback_text = if is_picture {
@@ -759,7 +955,7 @@ impl PracticeApp {
         };
         let canonical_word = item.llm_reference_answer().to_owned();
         let ref_list = item.reference_answers.clone();
-        let judge_config = if is_picture {
+        let judge_config = if is_picture || is_chinese_english {
             None
         } else {
             match load_config(&self.paths.config_path) {
@@ -771,9 +967,13 @@ impl PracticeApp {
                 }
             }
         };
-        let mode = judge_config
-            .as_ref()
-            .map_or(crate::config::JudgeMode::Local, |c| c.judge_mode);
+        let mode = if is_chinese_english {
+            crate::config::JudgeMode::Local
+        } else {
+            judge_config
+                .as_ref()
+                .map_or(crate::config::JudgeMode::Local, |c| c.judge_mode)
+        };
         if let Some(outcome) = judge_locally(mode, deck.mode, item, &trimmed) {
             self.record_completed_judgement(
                 &sym_owned,
@@ -899,10 +1099,70 @@ impl PracticeApp {
                         self.focus_answer_next_frame = true;
                     }
                 },
+                PracticeResult::GroupedRound(Ok(round)) => {
+                    self.current_symbol = Some(round.question.word.clone());
+                    self.grouped_round = Some(round);
+                    self.feedback_kind = FeedbackKind::Neutral;
+                    self.feedback_text.clear();
+                    self.focus_answer_next_frame = true;
+                }
+                PracticeResult::EmotionScenario(Ok(scenario)) => {
+                    self.emotion_scenario = Some(scenario);
+                    self.feedback_kind = FeedbackKind::Neutral;
+                    self.feedback_text.clear();
+                    self.focus_answer_next_frame = true;
+                }
+                PracticeResult::EmotionSentenceJudgement {
+                    deck_id,
+                    word,
+                    answer,
+                    outcome,
+                } => match outcome {
+                    Ok(judgement) => {
+                        self.record_emotion_sentence_judgement(&deck_id, &word, &answer, judgement)
+                    }
+                    Err(error) => {
+                        self.feedback_kind = FeedbackKind::Error;
+                        self.feedback_text = format!("判定失败，未记录本题：{error}");
+                        self.focus_answer_next_frame = true;
+                    }
+                },
                 PracticeResult::EmotionQuestion(Ok(question)) => {
                     self.emotion_question = Some(question);
                     self.feedback_kind = FeedbackKind::Neutral;
                     self.feedback_text.clear();
+                }
+                PracticeResult::EmotionJudgement {
+                    deck_id,
+                    word,
+                    choice,
+                    answer,
+                    outcome,
+                } => match outcome {
+                    Ok(judgement) => self.record_emotion_judgement(
+                        &deck_id,
+                        &word,
+                        &answer,
+                        choice,
+                        judgement.correct,
+                        judgement.reason,
+                    ),
+                    Err(error) => self.record_emotion_judgement(
+                        &deck_id,
+                        &word,
+                        &answer,
+                        choice,
+                        false,
+                        format!("模型复核失败，按原判定：{error}"),
+                    ),
+                },
+                PracticeResult::EmotionDefinitionJudgement {
+                    deck_id,
+                    word,
+                    answer,
+                    outcome,
+                } => {
+                    self.record_emotion_definition_judgement(&deck_id, &word, &answer, outcome);
                 }
                 PracticeResult::MathQuestion(Ok((latex, rendered))) => {
                     self.current_math_latex = Some(latex);
@@ -916,7 +1176,9 @@ impl PracticeApp {
                 } => {
                     self.record_math_grade(&answer, outcome);
                 }
-                PracticeResult::EmotionQuestion(Err(error))
+                PracticeResult::GroupedRound(Err(error))
+                | PracticeResult::EmotionScenario(Err(error))
+                | PracticeResult::EmotionQuestion(Err(error))
                 | PracticeResult::MathQuestion(Err(error))
                 | PracticeResult::MathGrade {
                     outcome: Err(error),
@@ -930,6 +1192,10 @@ impl PracticeApp {
     }
 
     pub fn set_emotion_mode(&mut self, mode: EmotionQuizMode) {
+        if self.emotion_mode == mode {
+            return;
+        }
+        self.reset_emotion_question();
         self.emotion_mode = mode;
     }
 
@@ -937,15 +1203,152 @@ impl PracticeApp {
         self.emotion_question.as_ref()
     }
 
-    fn next_emotion_question(&mut self, index: usize) {
-        self.emotion_question = None;
-        self.emotion_choice = None;
-        self.current_symbol = None;
+    fn emotion_learn_items(&self, index: usize) -> Vec<DeckItem> {
         let deck = &self.decks[index];
+        match self
+            .emotion_training
+            .groups
+            .get(self.emotion_training.current_group)
+        {
+            Some(prompts) => prompts
+                .iter()
+                .filter_map(|prompt| deck.item_for(prompt).cloned())
+                .collect(),
+            None => deck.items.clone(),
+        }
+    }
+
+    fn ensure_emotion_group_state(&mut self, index: usize) {
+        let deck_id = self.decks[index].id.clone();
+        if self.emotion_training_deck.as_deref() == Some(deck_id.as_str()) {
+            return;
+        }
+        let deck = self.decks[index].clone();
+        let stored = crate::history::load_emotion_group_state(&self.paths.database_path, &deck.id)
+            .unwrap_or(None);
+        let mut state = stored.unwrap_or_default();
+        if state.group_size == 0 {
+            state.group_size = 20;
+        }
+        if deck.items.is_empty() {
+            state.groups.clear();
+            state.current_group = 0;
+        } else if !emotion_groups_valid(&state.groups, &deck) {
+            state.groups = build_emotion_groups(&deck.items, state.group_size);
+            state.current_group = 0;
+            let _ = crate::history::save_emotion_group_state(
+                &self.paths.database_path,
+                &deck.id,
+                &state,
+            );
+        }
+        if state.current_group >= state.groups.len() {
+            state.current_group = state.groups.len().saturating_sub(1);
+        }
+        self.emotion_training = state;
+        self.emotion_training_deck = Some(deck.id);
+    }
+
+    fn persist_emotion_group(&mut self, deck_id: &str) {
+        if let Err(error) = crate::history::save_emotion_group_state(
+            &self.paths.database_path,
+            deck_id,
+            &self.emotion_training,
+        ) {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = format!("保存情绪词分组失败：{error:#}");
+        }
+    }
+
+    fn reset_emotion_question(&mut self) {
+        self.active_request_id = None;
+        self.is_judging = false;
+        self.emotion_question = None;
+        self.emotion_scenario = None;
+        self.emotion_choice = None;
+        self.emotion_dont_know = false;
+        self.current_symbol = None;
+        self.current_answered = false;
+        self.feedback_text.clear();
+        self.feedback_kind = FeedbackKind::Neutral;
+    }
+
+    fn set_emotion_training_mode(&mut self, index: usize, mode: EmotionTrainingMode) {
+        self.ensure_emotion_group_state(index);
+        if self.emotion_training.mode == mode {
+            return;
+        }
+        self.emotion_training.mode = mode;
+        self.reset_emotion_question();
+        let deck_id = self.decks[index].id.clone();
+        self.persist_emotion_group(&deck_id);
+    }
+
+    fn set_emotion_group_size(&mut self, index: usize, size: usize) {
+        self.ensure_emotion_group_state(index);
+        let size = size.clamp(1, 500);
+        if self.emotion_training.group_size == size {
+            return;
+        }
+        self.emotion_training.group_size = size;
+        self.regroup_emotion(index);
+    }
+
+    fn regroup_emotion(&mut self, index: usize) {
+        self.ensure_emotion_group_state(index);
+        let deck = self.decks[index].clone();
+        self.emotion_training.groups =
+            build_emotion_groups(&deck.items, self.emotion_training.group_size);
+        self.emotion_training.current_group = 0;
+        self.reset_emotion_question();
+        self.persist_emotion_group(&deck.id);
+    }
+
+    fn jump_emotion_group(&mut self, index: usize, group: usize) {
+        self.ensure_emotion_group_state(index);
+        let total = self.emotion_training.groups.len();
+        if total == 0 {
+            return;
+        }
+        let target = group.min(total - 1);
+        self.emotion_training.current_group = target;
+        self.reset_emotion_question();
+        let deck_id = self.decks[index].id.clone();
+        self.persist_emotion_group(&deck_id);
+    }
+
+    fn next_emotion_question(&mut self, index: usize) {
+        if self.emotion_mode == EmotionQuizMode::Learn {
+            self.reset_emotion_question();
+            return;
+        }
+        self.emotion_question = None;
+        self.emotion_scenario = None;
+        self.emotion_choice = None;
+        self.emotion_dont_know = false;
+        self.current_symbol = None;
+        self.answer_input.clear();
+        self.ensure_emotion_group_state(index);
+        let deck = self.decks[index].clone();
+        let group_items: Vec<_> = if self.emotion_training.mode == EmotionTrainingMode::Grouped
+            && self.emotion_training.current_group < self.emotion_training.groups.len()
+        {
+            self.emotion_training.groups[self.emotion_training.current_group]
+                .iter()
+                .filter_map(|prompt| deck.item_for(prompt).cloned())
+                .collect()
+        } else {
+            deck.items.clone()
+        };
+        if group_items.is_empty() {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = "当前分组没有可练习词条。".into();
+            return;
+        }
         let target = match choose_deck_item_from_db(
             &self.paths.database_path,
             &deck.id,
-            &deck.items,
+            &group_items,
             &self.config,
         ) {
             Ok((item, _)) => item,
@@ -956,14 +1359,172 @@ impl PracticeApp {
             }
         };
         self.current_symbol = Some(target.prompt.clone());
+        self.feedback_kind = FeedbackKind::Neutral;
+        self.feedback_text.clear();
+        if self.emotion_mode == EmotionQuizMode::WriteDefinition {
+            self.emotion_question = Some(EmotionQuestion::listening(&target));
+            self.focus_answer_next_frame = true;
+            return;
+        }
+        if self.emotion_mode == EmotionQuizMode::Listening {
+            let question = EmotionQuestion::listening(&target);
+            if let Some(audio) = question.audio.clone() {
+                self.play_emotion_audio(&deck, &audio);
+            } else {
+                self.feedback_kind = FeedbackKind::Error;
+                self.feedback_text = "当前词条缺少发音音频，请重新导入带发音的词组包。".into();
+            }
+            self.emotion_question = Some(question);
+            self.focus_answer_next_frame = true;
+            return;
+        }
         let paths = self.paths.clone();
-        let deck = deck.clone();
+        if self.emotion_mode == EmotionQuizMode::ContextSentence {
+            self.start_model_request("正在生成英文情境…", None, move || {
+                PracticeResult::EmotionScenario(
+                    generate_emotion_scenario(&paths, &deck, &target)
+                        .map_err(|error| format!("生成情境失败：{error:#}")),
+                )
+            });
+            return;
+        }
         let mode = self.emotion_mode;
         self.start_model_request("正在生成情绪词题目…", None, move || {
             PracticeResult::EmotionQuestion(
                 generate_emotion_question(&paths, &deck, &target, mode)
                     .map_err(|error| format!("生成情绪词题目失败：{error:#}")),
             )
+        });
+    }
+
+    fn play_emotion_audio(&mut self, deck: &DeckDefinition, audio: &str) {
+        match deck.asset_path(Path::new(audio)) {
+            Ok(path) => {
+                if let Err(error) = crate::audio::play_ogg(&path) {
+                    self.feedback_kind = FeedbackKind::Error;
+                    self.feedback_text = format!("播放发音失败：{error:#}");
+                }
+            }
+            Err(error) => {
+                self.feedback_kind = FeedbackKind::Error;
+                self.feedback_text = format!("找不到发音文件：{error:#}");
+            }
+        }
+    }
+
+    pub fn submit_emotion_definition(&mut self) {
+        if self.is_judging || self.current_answered {
+            return;
+        }
+        let answer = self.answer_input.trim().to_owned();
+        if answer.is_empty() {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = "请用英文填写该单词的定义。".into();
+            self.focus_answer_next_frame = true;
+            return;
+        }
+        if !answer.is_ascii() {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = "定义必须使用英文填写。".into();
+            self.focus_answer_next_frame = true;
+            return;
+        }
+        let (Some(deck), Some(word)) = (self.active_deck(), self.current_symbol.clone()) else {
+            return;
+        };
+        let Some(item) = deck.item_for(&word).cloned() else {
+            return;
+        };
+        let deck_id = deck.id.clone();
+        let deck = deck.clone();
+        let reference = item.llm_reference_answer().to_owned();
+        let paths = self.paths.clone();
+        let result_word = word.clone();
+        let result_answer = answer.clone();
+        self.start_model_request("正在判断英文定义…", None, move || {
+            PracticeResult::EmotionDefinitionJudgement {
+                deck_id,
+                word: result_word,
+                answer: result_answer,
+                outcome: judge_emotion_definition(&paths, &deck, &word, &reference, &answer)
+                    .map_err(|error| format!("{error:#}")),
+            }
+        });
+    }
+
+    fn record_emotion_sentence_judgement(
+        &mut self,
+        deck_id: &str,
+        word: &str,
+        answer: &str,
+        judgement: EmotionJudgement,
+    ) {
+        if let Err(error) = record_attempt_for_deck(
+            &self.paths.database_path,
+            deck_id,
+            word,
+            answer,
+            judgement.correct,
+        ) {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = format!("保存情境造句练习结果失败：{error:#}");
+            return;
+        }
+        self.current_answered = true;
+        self.feedback_kind = if judgement.correct {
+            FeedbackKind::Correct
+        } else {
+            FeedbackKind::Incorrect
+        };
+        self.feedback_text = judgement.reason;
+    }
+
+    pub fn submit_emotion_sentence(&mut self) {
+        if self.is_judging || self.current_answered {
+            return;
+        }
+        let answer = self.answer_input.trim().to_owned();
+        if answer.is_empty() {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = "请用英文写一个句子。".into();
+            self.focus_answer_next_frame = true;
+            return;
+        }
+        if !answer.is_ascii() {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = "句子必须使用英文填写。".into();
+            self.focus_answer_next_frame = true;
+            return;
+        }
+        let (Some(deck), Some(word), Some(scenario)) = (
+            self.active_deck(),
+            self.current_symbol.clone(),
+            self.emotion_scenario.clone(),
+        ) else {
+            return;
+        };
+        let Some(item) = deck.item_for(&word).cloned() else {
+            return;
+        };
+        let deck_id = deck.id.clone();
+        let reference = item.llm_reference_answer().to_owned();
+        let paths = self.paths.clone();
+        let result_word = word.clone();
+        let result_answer = answer.clone();
+        self.start_model_request("正在判断英文句子…", None, move || {
+            PracticeResult::EmotionSentenceJudgement {
+                deck_id,
+                word: result_word,
+                answer: result_answer.clone(),
+                outcome: judge_emotion_sentence(
+                    &paths,
+                    &word,
+                    &reference,
+                    &scenario.context,
+                    &result_answer,
+                )
+                .map_err(|error| format!("{error:#}")),
+            }
         });
     }
 
@@ -978,10 +1539,190 @@ impl PracticeApp {
         ) else {
             return;
         };
+        if question.listening {
+            return;
+        }
         let Some(answer) = question.options.get(choice) else {
             return;
         };
+        let answer = answer.clone();
         let correct = choice == question.correct_index;
+        if correct {
+            if let Err(error) =
+                record_attempt_for_deck(&self.paths.database_path, &deck.id, word, &answer, true)
+            {
+                self.feedback_kind = FeedbackKind::Error;
+                self.feedback_text = format!("保存情绪词练习结果失败：{error:#}");
+                return;
+            }
+            self.emotion_choice = Some(choice);
+            self.emotion_dont_know = false;
+            self.current_answered = true;
+            self.feedback_kind = FeedbackKind::Correct;
+            self.feedback_text.clear();
+            return;
+        }
+
+        let deck_id = deck.id.clone();
+        let word = word.to_owned();
+        let stem = question.stem.clone();
+        let paths = self.paths.clone();
+        self.emotion_choice = Some(choice);
+        self.emotion_dont_know = false;
+        self.current_answered = true;
+        let request_deck_id = deck_id.clone();
+        let request_word = word.clone();
+        let request_answer = answer.clone();
+        let started = self.start_model_request("正在复核答案…", None, move || {
+            PracticeResult::EmotionJudgement {
+                deck_id: request_deck_id,
+                word: request_word,
+                choice,
+                answer: request_answer.clone(),
+                outcome: judge_emotion_answer(&paths, &stem, &request_answer)
+                    .map_err(|error| format!("{error:#}")),
+            }
+        });
+        if !started {
+            self.record_emotion_judgement(
+                &deck_id,
+                &word,
+                &answer,
+                choice,
+                false,
+                "模型复核启动失败，按原判定。".into(),
+            );
+        }
+    }
+
+    fn record_emotion_definition_judgement(
+        &mut self,
+        deck_id: &str,
+        word: &str,
+        answer: &str,
+        outcome: Result<EmotionJudgement, String>,
+    ) {
+        match outcome {
+            Ok(judgement) => {
+                let correct = judgement.correct;
+                match record_attempt_for_deck(
+                    &self.paths.database_path,
+                    deck_id,
+                    word,
+                    answer,
+                    correct,
+                ) {
+                    Ok(()) => {
+                        self.current_answered = true;
+                        self.feedback_kind = if correct {
+                            FeedbackKind::Correct
+                        } else {
+                            FeedbackKind::Incorrect
+                        };
+                        self.feedback_text = judgement.reason;
+                    }
+                    Err(error) => {
+                        self.feedback_kind = FeedbackKind::Error;
+                        self.feedback_text = format!("保存定义练习结果失败：{error:#}");
+                    }
+                }
+            }
+            Err(error) => {
+                self.feedback_kind = FeedbackKind::Error;
+                self.feedback_text = format!("模型判定失败，未记录本题：{error}");
+            }
+        }
+    }
+
+    fn record_emotion_judgement(
+        &mut self,
+        deck_id: &str,
+        word: &str,
+        answer: &str,
+        choice: usize,
+        correct: bool,
+        reason: String,
+    ) {
+        if let Err(error) =
+            record_attempt_for_deck(&self.paths.database_path, deck_id, word, answer, correct)
+        {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = format!("保存情绪词练习结果失败：{error:#}");
+            return;
+        }
+        self.current_answered = true;
+        if correct {
+            if let Some(question) = self.emotion_question.as_mut() {
+                question.correct_index = choice;
+            }
+            self.feedback_kind = FeedbackKind::Correct;
+            self.feedback_text = reason;
+        } else {
+            self.feedback_kind = FeedbackKind::Incorrect;
+            self.feedback_text = reason;
+        }
+    }
+
+    /// Marks the current emotion question as unknown, records a wrong attempt,
+    /// and reveals the correct answer.
+    pub fn submit_emotion_dont_know(&mut self) {
+        if self.is_judging || self.current_answered {
+            return;
+        }
+        let (Some(deck), Some(word), Some(question)) = (
+            self.active_deck(),
+            self.current_symbol.as_deref(),
+            self.emotion_question.as_ref(),
+        ) else {
+            return;
+        };
+        let expected = if question.listening {
+            question.answer.clone().unwrap_or_else(|| word.to_owned())
+        } else {
+            question
+                .options
+                .get(question.correct_index)
+                .cloned()
+                .unwrap_or_default()
+        };
+        if let Err(error) =
+            record_attempt_for_deck(&self.paths.database_path, &deck.id, word, "(不会)", false)
+        {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = format!("保存情绪词练习结果失败：{error:#}");
+            return;
+        }
+        self.emotion_choice = None;
+        self.emotion_dont_know = true;
+        self.current_answered = true;
+        self.feedback_kind = FeedbackKind::Incorrect;
+        self.feedback_text = format!("不会。正确答案：{expected}");
+    }
+
+    /// Grades a local listening/dictation answer against the target word.
+    pub fn submit_emotion_dictation(&mut self) {
+        if self.is_judging || self.current_answered {
+            return;
+        }
+        let (Some(deck), Some(word), Some(question)) = (
+            self.active_deck(),
+            self.current_symbol.as_deref(),
+            self.emotion_question.as_ref(),
+        ) else {
+            return;
+        };
+        if !question.listening {
+            return;
+        }
+        let expected = question.answer.clone().unwrap_or_else(|| word.to_owned());
+        let answer = self.answer_input.trim();
+        if answer.is_empty() {
+            self.feedback_kind = FeedbackKind::Error;
+            self.feedback_text = "请先写出你听到的英文单词。".into();
+            self.focus_answer_next_frame = true;
+            return;
+        }
+        let correct = normalize_dictation(answer) == normalize_dictation(&expected);
         if let Err(error) =
             record_attempt_for_deck(&self.paths.database_path, &deck.id, word, answer, correct)
         {
@@ -989,14 +1730,19 @@ impl PracticeApp {
             self.feedback_text = format!("保存情绪词练习结果失败：{error:#}");
             return;
         }
-        self.emotion_choice = Some(choice);
+        self.emotion_choice = None;
+        self.emotion_dont_know = false;
         self.current_answered = true;
         self.feedback_kind = if correct {
             FeedbackKind::Correct
         } else {
             FeedbackKind::Incorrect
         };
-        self.feedback_text.clear();
+        self.feedback_text = if correct {
+            "回答正确".into()
+        } else {
+            format!("正确答案：{expected}")
+        };
     }
 
     fn load_math_selection(&mut self, index: usize) {
@@ -1326,6 +2072,7 @@ impl PracticeApp {
             Page::BrowseDeck(index) => &self.decks[index].name,
             Page::Stats => "练习统计",
             Page::Mastery(index) => &self.decks[index].name,
+            Page::ChineseEnglishSelect => "汉译英",
             Page::Practice(_) => return,
         };
         ui.label(RichText::new(title).size(28.0).strong());
@@ -1344,6 +2091,7 @@ impl PracticeApp {
                 }
                 let mut selected = None;
                 let mut export_requested = None;
+                let mut delete_requested = None;
                 surface().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let name_width = (ui.available_width() - 330.0).max(100.0);
@@ -1365,7 +2113,13 @@ impl PracticeApp {
                                         .link(RichText::new(&deck.name).size(17.0).strong())
                                         .clicked()
                                     {
-                                        selected = Some(Page::Practice(index));
+                                        selected = Some(
+                                            if deck.id == crate::chinese_english::PARENT_DECK_ID {
+                                                Page::ChineseEnglishSelect
+                                            } else {
+                                                Page::Practice(index)
+                                            },
+                                        );
                                     }
                                     ui.label(muted(&deck.description).size(13.0));
                                 });
@@ -1392,7 +2146,13 @@ impl PracticeApp {
                                         )
                                         .clicked()
                                     {
-                                        selected = Some(Page::Practice(index));
+                                        selected = Some(
+                                            if deck.id == crate::chinese_english::PARENT_DECK_ID {
+                                                Page::ChineseEnglishSelect
+                                            } else {
+                                                Page::Practice(index)
+                                            },
+                                        );
                                     }
                                     if ui
                                         .add(
@@ -1404,15 +2164,27 @@ impl PracticeApp {
                                     {
                                         selected = Some(Page::BrowseDeck(index));
                                     }
-                                    if ui
-                                        .add_enabled(
-                                            self.import_rx.is_none(),
-                                            egui::Button::new("导出"),
-                                        )
-                                        .on_hover_text("导出为 ZIP")
-                                        .clicked()
+                                    if deck.id != crate::chinese_english::PARENT_DECK_ID
+                                        && ui
+                                            .add_enabled(
+                                                self.import_rx.is_none(),
+                                                egui::Button::new("导出"),
+                                            )
+                                            .on_hover_text("导出为 ZIP")
+                                            .clicked()
                                     {
                                         export_requested = Some(index);
+                                    }
+                                    if deck.id != crate::chinese_english::PARENT_DECK_ID
+                                        && ui
+                                            .add_enabled(
+                                                self.import_rx.is_none(),
+                                                egui::Button::new("删除"),
+                                            )
+                                            .on_hover_text("删除词组包和练习记录")
+                                            .clicked()
+                                    {
+                                        delete_requested = Some(deck.id.clone());
                                     }
                                 });
                                 ui.end_row();
@@ -1421,6 +2193,9 @@ impl PracticeApp {
                 });
                 if let Some(index) = export_requested {
                     self.choose_export_destination(index);
+                }
+                if let Some(deck_id) = delete_requested {
+                    self.pending_delete = Some(deck_id);
                 }
                 if let Some(page) = selected {
                     self.navigate(page);
@@ -1439,6 +2214,57 @@ impl PracticeApp {
                     ui.label(muted("下载词组包后，选择 ZIP 文件安装。"));
                     self.render_pack_import(ui);
                 });
+            }
+            Page::ChineseEnglishSelect => {
+                if ui.button("返回练习组").clicked() {
+                    self.navigate(Page::Home);
+                    return;
+                }
+                ui.label(muted(self.chinese_english_source.display().to_string()));
+                if ui.button("重新扫描").clicked() {
+                    self.reload_chinese_english_categories();
+                }
+                if let Some(error) = &self.chinese_english_error {
+                    ui.colored_label(Color32::DARK_RED, error);
+                } else {
+                    let mut selected = None;
+                    let mut export_requested = None;
+                    for (index, deck) in self.decks.iter().enumerate() {
+                        if deck.mode != DeckMode::ChineseToEnglish
+                            || deck.id == crate::chinese_english::PARENT_DECK_ID
+                        {
+                            continue;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(&deck.name);
+                            ui.label(muted(format!("{} 个词条", deck.items.len())));
+                            if ui.button("开始练习").clicked() {
+                                selected = Some(index);
+                            }
+                            if ui
+                                .add_enabled(self.import_rx.is_none(), egui::Button::new("导出"))
+                                .on_hover_text("导出为 ZIP")
+                                .clicked()
+                            {
+                                export_requested = Some(index);
+                            }
+                        });
+                    }
+                    if selected.is_none()
+                        && !self.decks.iter().any(|deck| {
+                            deck.mode == DeckMode::ChineseToEnglish
+                                && deck.id != crate::chinese_english::PARENT_DECK_ID
+                        })
+                    {
+                        ui.label(muted("没有可练习的 TXT 词组。"));
+                    }
+                    if let Some(index) = export_requested {
+                        self.choose_export_destination(index);
+                    }
+                    if let Some(index) = selected {
+                        self.navigate(Page::Practice(index));
+                    }
+                }
             }
             Page::Browse | Page::BrowseDeck(_) => {
                 let focused = match self.page {
@@ -1610,17 +2436,30 @@ impl eframe::App for PracticeApp {
                             self.render_math_practice(ui, ctx, index);
                             return;
                         }
-                        DeckMode::EmotionQuiz => {
-                            self.render_emotion_practice(ui, ctx);
+                        DeckMode::GroupedVocabulary => {
+                            self.render_grouped_practice(ui, ctx, index);
                             return;
                         }
-                        DeckMode::SingleSymbol | DeckMode::ImageVocabulary => {}
+                        DeckMode::EmotionQuiz => {
+                            self.render_emotion_practice(ui, ctx, index);
+                            return;
+                        }
+                        DeckMode::SingleSymbol
+                        | DeckMode::ImageVocabulary
+                        | DeckMode::ChineseToEnglish => {}
                     }
                     let is_picture = self.decks[index].mode == DeckMode::ImageVocabulary;
+                    let is_chinese_english =
+                        self.decks[index].mode == DeckMode::ChineseToEnglish;
                     if is_picture {
                         self.render_picture(ui, ctx, index);
                     } else {
-                    let display_sym = self.current_symbol.as_deref().unwrap_or("—");
+                    let display_sym = self
+                        .current_symbol
+                        .as_deref()
+                        .and_then(|symbol| self.decks[index].item_for(symbol))
+                        .map(|item| item.display_title())
+                        .unwrap_or("—");
                     egui::Frame::default()
                         .fill(Color32::from_rgb(238, 244, 251))
                         .stroke(Stroke::new(1.0, Color32::from_rgb(203, 213, 225)))
@@ -1648,7 +2487,13 @@ impl eframe::App for PracticeApp {
                         input_enabled,
                         egui::TextEdit::singleline(&mut self.answer_input)
                             .id(answer_id)
-                            .hint_text(if is_picture { "输入图片中物品的英文名称" } else { "例如：comma / question mark / left brace" })
+                            .hint_text(if is_picture {
+                                "输入图片中物品的英文名称"
+                            } else if is_chinese_english {
+                                "输入对应的英文"
+                            } else {
+                                "例如：comma / question mark / left brace"
+                            })
                             .font(egui::FontId::proportional(17.5))
                             .margin(egui::Margin::symmetric(12, 10))
                             .desired_width(f32::INFINITY),
@@ -1881,6 +2726,7 @@ impl eframe::App for PracticeApp {
         self.poll_judgements();
         self.poll_pack_import(ctx);
         self.render_import_conflicts(ctx);
+        self.render_delete_confirmation(ctx);
         if self.in_flight.len() != before {
             ctx.request_repaint();
         } else if !self.in_flight.is_empty() {
@@ -1945,49 +2791,320 @@ impl PracticeApp {
         }
     }
 
-    fn render_emotion_practice(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_emotion_practice(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, index: usize) {
+        self.ensure_emotion_group_state(index);
+        let alt_held = ui.input(|i| i.modifiers.alt);
+        let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+        let learning = self.emotion_mode == EmotionQuizMode::Learn;
+        let writing_definition = self.emotion_mode == EmotionQuizMode::WriteDefinition;
+        let context_sentence = self.emotion_mode == EmotionQuizMode::ContextSentence;
+        let listening = self
+            .emotion_question
+            .as_ref()
+            .is_some_and(|question| question.listening);
+        let answered = self.current_answered;
+        let waiting_for_context = context_sentence && self.emotion_scenario.is_none();
+        if !self.is_judging && !learning {
+            if writing_definition || context_sentence {
+                if enter_pressed {
+                    if answered
+                        || waiting_for_context
+                        || (writing_definition && self.emotion_question.is_none())
+                    {
+                        self.next_question();
+                    } else if context_sentence {
+                        self.submit_emotion_sentence();
+                    } else {
+                        self.submit_emotion_definition();
+                    }
+                }
+            } else if listening {
+                if enter_pressed {
+                    if answered || self.emotion_question.is_none() {
+                        self.next_question();
+                    } else {
+                        self.submit_emotion_dictation();
+                    }
+                }
+            } else if enter_pressed && (answered || self.emotion_question.is_none()) {
+                self.next_question();
+            } else if !context_sentence && !answered && self.emotion_question.is_some() {
+                let picked = if ui.input(|i| i.key_pressed(Key::A)) {
+                    Some(0)
+                } else if ui.input(|i| i.key_pressed(Key::B)) {
+                    Some(1)
+                } else if ui.input(|i| i.key_pressed(Key::C)) {
+                    Some(2)
+                } else if ui.input(|i| i.key_pressed(Key::D)) {
+                    Some(3)
+                } else {
+                    None
+                };
+                if let Some(choice) = picked {
+                    self.submit_emotion_choice(choice);
+                } else if ui.input(|i| i.key_pressed(Key::N)) {
+                    self.submit_emotion_dont_know();
+                }
+            }
+        }
+        if !self.is_judging
+            && !ctx.wants_keyboard_input()
+            && (self.emotion_training.mode == EmotionTrainingMode::Grouped || learning)
+            && !listening
+        {
+            if ui.input(|i| i.key_pressed(Key::R)) {
+                self.regroup_emotion(index);
+            } else if ui.input(|i| i.key_pressed(Key::OpenBracket)) {
+                let current = self.emotion_training.current_group;
+                self.jump_emotion_group(index, current.saturating_sub(1));
+            } else if ui.input(|i| i.key_pressed(Key::CloseBracket)) {
+                let current = self.emotion_training.current_group;
+                self.jump_emotion_group(index, current + 1);
+            }
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("训练方式");
+            for mode in [EmotionTrainingMode::Random, EmotionTrainingMode::Grouped] {
+                if ui
+                    .radio(self.emotion_training.mode == mode, mode.label())
+                    .clicked()
+                {
+                    self.set_emotion_training_mode(index, mode);
+                }
+            }
+        });
+        if self.emotion_training.mode == EmotionTrainingMode::Grouped || learning {
+            let total = self.emotion_training.groups.len();
+            let current = self.emotion_training.current_group;
+            let group_len = self
+                .emotion_training
+                .groups
+                .get(current)
+                .map_or(0, Vec::len);
+            let mut size = self.emotion_training.group_size;
+            let mut jump_to = current;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("每组");
+                if ui
+                    .add(egui::DragValue::new(&mut size).range(1..=500).speed(1.0))
+                    .changed()
+                {
+                    self.set_emotion_group_size(index, size);
+                }
+                ui.label("个");
+                if ui
+                    .button(shortcut_label("重新分组", "R", alt_held))
+                    .clicked()
+                {
+                    self.regroup_emotion(index);
+                }
+                if total == 0 {
+                    ui.label(muted("没有可分组词条。"));
+                    return;
+                }
+                ui.separator();
+                ui.label(format!("第 {}/{} 组", current + 1, total));
+                ui.label(muted(format!("本组 {group_len} 个")));
+                if ui
+                    .add_enabled(
+                        current > 0,
+                        egui::Button::new(shortcut_label("上一组", "[", alt_held)),
+                    )
+                    .clicked()
+                {
+                    self.jump_emotion_group(index, current - 1);
+                }
+                if ui
+                    .add_enabled(
+                        current + 1 < total,
+                        egui::Button::new(shortcut_label("下一组", "]", alt_held)),
+                    )
+                    .clicked()
+                {
+                    self.jump_emotion_group(index, current + 1);
+                }
+                egui::ComboBox::from_id_salt("emotion_group_jump")
+                    .selected_text(format!("跳到第 {} 组", current + 1))
+                    .show_ui(ui, |ui| {
+                        for group in 0..total {
+                            ui.selectable_value(
+                                &mut jump_to,
+                                group,
+                                format!("第 {} 组", group + 1),
+                            );
+                        }
+                    });
+                if jump_to != current {
+                    self.jump_emotion_group(index, jump_to);
+                }
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             ui.strong("出题方式");
-            for mode in EmotionQuizMode::ALL {
+            for mode in EmotionQuizMode::ALL_UI {
                 if ui.radio(self.emotion_mode == mode, mode.label()).clicked() {
                     self.set_emotion_mode(mode);
                 }
             }
         });
+        if learning && self.emotion_training.mode == EmotionTrainingMode::Random {
+            ui.label(muted("认识单词按分组浏览。"));
+        }
+        if alt_held {
+            if learning {
+                ui.label(muted("快捷键提示：[ / ] 上一组/下一组，R 重新分组。"));
+            } else if writing_definition || context_sentence {
+                ui.label(muted(
+                    "快捷键提示：Enter 提交答案或生成下一题，[ / ] 上一组/下一组，R 重新分组。",
+                ));
+            } else {
+                ui.label(muted("快捷键提示：A/B/C/D 选项，N 不会，Enter 下一题，P 播放发音，[ / ] 上一组/下一组，R 重新分组。"));
+            }
+        }
+        if learning {
+            self.render_emotion_learn(ui, index);
+            return;
+        }
 
-        if let Some(question) = &self.emotion_question {
+        if context_sentence {
+            if let Some(scenario) = self.emotion_scenario.clone() {
+                surface().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("情境").strong().size(17.0));
+                    ui.label(RichText::new(&scenario.context).size(19.0));
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(self.current_symbol.as_deref().unwrap_or_default())
+                            .size(25.0)
+                            .strong(),
+                    );
+                    ui.label(muted("请用这个情绪词写一个符合上述情境的英文句子。"));
+                    let enabled = !self.is_judging && !self.current_answered;
+                    let response = ui.add_enabled(
+                        enabled,
+                        egui::TextEdit::multiline(&mut self.answer_input)
+                            .hint_text("Write one English sentence…")
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if self.focus_answer_next_frame && enabled {
+                        response.request_focus();
+                        self.focus_answer_next_frame = false;
+                    }
+                });
+            }
+        }
+
+        if let Some(question) = self.emotion_question.clone() {
             let mut picked = None;
+            let mut replay_audio = None;
             surface().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(&question.stem).size(19.0).strong());
-                for (index, (letter, option)) in ['A', 'B', 'C', 'D']
-                    .into_iter()
-                    .zip(&question.options)
-                    .enumerate()
-                {
-                    let text = format!("{letter}.  {option}");
-                    if let Some(choice) = self.emotion_choice {
-                        let text = if index == question.correct_index {
-                            RichText::new(format!("{text}  ✓"))
-                                .strong()
-                                .color(Color32::from_rgb(21, 128, 61))
-                        } else if index == choice {
-                            RichText::new(format!("{text}  ✗"))
-                                .color(Color32::from_rgb(180, 35, 24))
-                        } else {
-                            muted(text)
-                        };
-                        ui.label(text);
-                    } else if ui
-                        .add(
-                            egui::Button::new(text).min_size(Vec2::new(ui.available_width(), 34.0)),
-                        )
-                        .clicked()
+                if writing_definition {
+                    ui.label(
+                        RichText::new(self.current_symbol.as_deref().unwrap_or_default())
+                            .size(28.0)
+                            .strong(),
+                    );
+                    ui.label(muted("请用英文写出这个单词的定义。"));
+                    let input_enabled = !self.is_judging && !self.current_answered;
+                    let response = ui.add_enabled(
+                        input_enabled,
+                        egui::TextEdit::multiline(&mut self.answer_input)
+                            .hint_text("Write an English definition…")
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if self.focus_answer_next_frame && input_enabled {
+                        response.request_focus();
+                        self.focus_answer_next_frame = false;
+                    }
+                } else if question.listening {
+                    if self.current_answered {
+                        if let Some(phonetic) = &question.phonetic {
+                            ui.label(muted(format!("音标：{phonetic}")));
+                        }
+                    }
+                    if question.audio.is_some() {
+                        if ui
+                            .button(shortcut_label("播放发音", "P", alt_held))
+                            .clicked()
+                        {
+                            replay_audio = question.audio.clone();
+                        }
+                    } else {
+                        ui.colored_label(Color32::DARK_RED, "当前词条缺少发音音频。");
+                    }
+                    let input_enabled = !self.is_judging && !self.current_answered;
+                    let response = ui.add_enabled(
+                        input_enabled,
+                        egui::TextEdit::singleline(&mut self.answer_input)
+                            .hint_text("听发音，写出对应的英文单词")
+                            .font(egui::FontId::proportional(17.5))
+                            .margin(egui::Margin::symmetric(12, 10))
+                            .desired_width(f32::INFINITY),
+                    );
+                    if self.focus_answer_next_frame && input_enabled {
+                        response.request_focus();
+                        self.focus_answer_next_frame = false;
+                    }
+                    if !response.has_focus() && ui.input(|i| i.key_pressed(Key::P)) {
+                        replay_audio = question.audio.clone();
+                    }
+                } else {
+                    for (index, (letter, option)) in ['A', 'B', 'C', 'D']
+                        .into_iter()
+                        .zip(&question.options)
+                        .enumerate()
                     {
-                        picked = Some(index);
+                        let text = format!("{letter}.  {option}");
+                        let answered = self.emotion_choice.is_some() || self.emotion_dont_know;
+                        if answered {
+                            let text = if self.is_judging
+                                && self.feedback_kind == FeedbackKind::Pending
+                            {
+                                if self.emotion_choice == Some(index) {
+                                    RichText::new(format!("{text}  …")).strong()
+                                } else {
+                                    muted(text)
+                                }
+                            } else if index == question.correct_index {
+                                RichText::new(format!("{text}  √"))
+                                    .strong()
+                                    .color(Color32::from_rgb(21, 128, 61))
+                            } else if !self.emotion_dont_know && self.emotion_choice == Some(index)
+                            {
+                                RichText::new(format!("{text}  ×"))
+                                    .color(Color32::from_rgb(180, 35, 24))
+                            } else {
+                                muted(text)
+                            };
+                            ui.label(text);
+                        } else {
+                            let label = if alt_held {
+                                format!("{text}　（{letter}）")
+                            } else {
+                                text
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(label)
+                                        .min_size(Vec2::new(ui.available_width(), 34.0)),
+                                )
+                                .clicked()
+                            {
+                                picked = Some(index);
+                            }
+                        }
                     }
                 }
             });
+            if let Some(audio) = replay_audio {
+                let deck = self.decks[index].clone();
+                self.play_emotion_audio(&deck, &audio);
+            }
             if let Some(choice) = picked {
                 self.submit_emotion_choice(choice);
             }
@@ -2003,25 +3120,136 @@ impl PracticeApp {
             }
             FeedbackKind::Correct => {
                 ui.colored_label(Color32::from_rgb(21, 128, 61), "回答正确");
+                if !self.feedback_text.is_empty() {
+                    ui.label(&self.feedback_text);
+                }
             }
             FeedbackKind::Incorrect => {
                 ui.colored_label(Color32::from_rgb(180, 35, 24), "回答错误");
+                if !self.feedback_text.is_empty() {
+                    ui.label(&self.feedback_text);
+                }
             }
             FeedbackKind::Neutral => {}
         }
 
-        let next = if self.emotion_question.is_none() {
-            "生成题目"
-        } else if self.current_answered {
-            "下一题"
-        } else {
-            "跳过"
-        };
-        if ui
-            .add_enabled(!self.is_judging, egui::Button::new(next))
-            .clicked()
-        {
-            self.next_question();
+        ui.horizontal(|ui| {
+            let can_answer =
+                self.emotion_question.is_some() && !self.current_answered && !self.is_judging;
+            let can_answer_sentence =
+                self.emotion_scenario.is_some() && !self.current_answered && !self.is_judging;
+            if context_sentence
+                && ui
+                    .add_enabled(
+                        can_answer_sentence,
+                        egui::Button::new(shortcut_label("提交句子", "Enter", alt_held)),
+                    )
+                    .clicked()
+            {
+                self.submit_emotion_sentence();
+            }
+            if writing_definition
+                && ui
+                    .add_enabled(
+                        can_answer,
+                        egui::Button::new(shortcut_label("提交定义", "Enter", alt_held)),
+                    )
+                    .clicked()
+            {
+                self.submit_emotion_definition();
+            }
+            if listening
+                && ui
+                    .add_enabled(
+                        can_answer,
+                        egui::Button::new(shortcut_label("检查答案", "Enter", alt_held)),
+                    )
+                    .clicked()
+            {
+                self.submit_emotion_dictation();
+            }
+            if !context_sentence
+                && ui
+                    .add_enabled(
+                        can_answer,
+                        egui::Button::new(shortcut_label("不会", "N", alt_held)),
+                    )
+                    .clicked()
+            {
+                self.submit_emotion_dont_know();
+            }
+            let next = if context_sentence {
+                if waiting_for_context {
+                    "生成情境"
+                } else if self.current_answered {
+                    "下一题"
+                } else {
+                    "跳过"
+                }
+            } else if self.emotion_question.is_none() {
+                "生成题目"
+            } else if self.current_answered {
+                "下一题"
+            } else {
+                "跳过"
+            };
+            if ui
+                .add_enabled(
+                    !self.is_judging,
+                    egui::Button::new(shortcut_label(next, "Enter", alt_held)),
+                )
+                .clicked()
+            {
+                self.next_question();
+            }
+        });
+    }
+
+    fn render_emotion_learn(&mut self, ui: &mut egui::Ui, index: usize) {
+        let deck = self.decks[index].clone();
+        let items = self.emotion_learn_items(index);
+        ui.label(muted(format!("本组单词：{} 个", items.len())));
+        if items.is_empty() {
+            ui.label(muted("本组没有词条。"));
+            if self.feedback_kind == FeedbackKind::Error {
+                ui.colored_label(Color32::DARK_RED, &self.feedback_text);
+            }
+            return;
+        }
+        let mut replay_audio = None;
+        surface().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for item in &items {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&item.prompt).size(19.0).strong());
+                    match &item.phonetic {
+                        Some(phonetic) => {
+                            ui.label(muted(phonetic));
+                        }
+                        None => {
+                            ui.label(muted("无音标"));
+                        }
+                    }
+                    if let Some(audio) = &item.audio {
+                        if ui.button("播放发音").clicked() {
+                            replay_audio = Some(audio.clone());
+                        }
+                    } else {
+                        ui.label(muted("无发音"));
+                    }
+                    let url = cambridge_dictionary_url(&item.prompt);
+                    ui.hyperlink_to("剑桥词典", url);
+                });
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(audio) = replay_audio {
+            self.feedback_kind = FeedbackKind::Neutral;
+            self.feedback_text.clear();
+            self.play_emotion_audio(&deck, &audio);
+        }
+        if self.feedback_kind == FeedbackKind::Error {
+            ui.colored_label(Color32::DARK_RED, &self.feedback_text);
         }
     }
 
@@ -2290,6 +3518,24 @@ impl PracticeApp {
     }
 }
 
+fn normalize_dictation(answer: &str) -> String {
+    answer
+        .trim()
+        .to_lowercase()
+        .replace(['-', '–', '—'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shortcut_label(label: &str, key: &str, show: bool) -> String {
+    if show {
+        format!("{label}（{key}）")
+    } else {
+        label.to_owned()
+    }
+}
+
 fn candidate_cjk_font_paths() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(windir) = env::var_os("WINDIR").or_else(|| env::var_os("SystemRoot")) {
@@ -2310,26 +3556,68 @@ fn candidate_cjk_font_paths() -> Vec<PathBuf> {
     candidates
 }
 
-/// Appends a CJK system font as a fallback after egui's built-in Western proportional/monospace fonts
-/// so English punctuation glyphs (`–`, `—`, quotes, braces) keep crisp Latin proportions while
-/// all Simplified Chinese UI text renders natively without tofu.
-pub fn configure_cjk_fonts(ctx: &egui::Context) {
-    for path in candidate_cjk_font_paths() {
-        if let Ok(bytes) = fs::read(&path) {
-            let mut fonts = FontDefinitions::default();
-            fonts.font_data.insert(
-                "system_cjk".to_owned(),
-                Arc::from(FontData::from_owned(bytes)),
-            );
-            if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
-                family.push("system_cjk".to_owned());
-            }
-            if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
-                family.push("system_cjk".to_owned());
-            }
-            ctx.set_fonts(fonts);
-            break;
+fn candidate_ipa_font_paths() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(windir) = env::var_os("WINDIR").or_else(|| env::var_os("SystemRoot")) {
+        let fonts_dir = PathBuf::from(windir).join("Fonts");
+        for name in ["segoeui.ttf", "arial.ttf", "calibri.ttf", "tahoma.ttf"] {
+            candidates.push(fonts_dir.join(name));
         }
+    }
+    for unix_path in [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    ] {
+        candidates.push(PathBuf::from(unix_path));
+    }
+    candidates
+}
+
+/// Adds system fallback fonts to egui's built-in fonts: an IPA-capable font first for phonetic
+/// symbols, then a CJK font so Simplified Chinese UI text renders without tofu.
+pub fn configure_cjk_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let mut changed = false;
+
+    if let Some(bytes) = candidate_ipa_font_paths()
+        .into_iter()
+        .find_map(|path| fs::read(path).ok())
+    {
+        fonts.font_data.insert(
+            "system_ipa".to_owned(),
+            Arc::from(FontData::from_owned(bytes)),
+        );
+        for family in [&FontFamily::Proportional, &FontFamily::Monospace] {
+            if let Some(family_fonts) = fonts.families.get_mut(family) {
+                family_fonts.insert(1.min(family_fonts.len()), "system_ipa".to_owned());
+            }
+        }
+        changed = true;
+    }
+
+    if let Some(bytes) = candidate_cjk_font_paths()
+        .into_iter()
+        .find_map(|path| fs::read(path).ok())
+    {
+        fonts.font_data.insert(
+            "system_cjk".to_owned(),
+            Arc::from(FontData::from_owned(bytes)),
+        );
+        for family in [&FontFamily::Proportional, &FontFamily::Monospace] {
+            if let Some(family_fonts) = fonts.families.get_mut(family) {
+                family_fonts.push("system_cjk".to_owned());
+            }
+        }
+        changed = true;
+    }
+
+    if changed {
+        ctx.set_fonts(fonts);
     }
 }
 

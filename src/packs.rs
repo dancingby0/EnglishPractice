@@ -148,6 +148,60 @@ pub fn export_pack(deck: &DeckDefinition, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Removes an installed pack directory. Only directories directly under the
+/// pack or legacy resource root are accepted.
+pub fn uninstall_pack(deck: &DeckDefinition, packs_dir: &Path, resources_dir: &Path) -> Result<()> {
+    let root = &deck.asset_root;
+    let inside_install_root = root
+        .parent()
+        .is_some_and(|parent| parent == packs_dir || parent == resources_dir);
+    ensure!(
+        inside_install_root,
+        "只能删除已安装的词组包目录：{}",
+        root.display()
+    );
+    ensure!(
+        root.join("deck.json").is_file(),
+        "词组目录缺少 deck.json：{}",
+        root.display()
+    );
+    fs::remove_dir_all(root).with_context(|| format!("无法删除词组包目录：{}", root.display()))?;
+    Ok(())
+}
+
+/// Exports a deck that has no installed directory, such as a TXT category.
+/// Only `deck.json` is written; reference regexes are omitted so answers are
+/// rebuilt from `canonical_name` and `aliases` when the pack is imported.
+pub fn export_pack_definition(deck: &DeckDefinition, destination: &Path) -> Result<()> {
+    ensure!(
+        destination.extension().and_then(|ext| ext.to_str()) == Some("zip"),
+        "导出文件必须使用 .zip 扩展名"
+    );
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut export = deck.clone();
+    for item in &mut export.items {
+        if !item.canonical_name.is_empty() {
+            item.reference_answers.clear();
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&export)?;
+    let temporary =
+        tempfile::NamedTempFile::new_in(destination.parent().unwrap_or_else(|| Path::new(".")))?;
+    let mut zip = zip::ZipWriter::new(temporary);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file("deck.json", options)?;
+    zip.write_all(&bytes)?;
+    let temporary = zip.finish()?;
+    temporary
+        .persist(destination)
+        .map_err(|error| error.error)
+        .with_context(|| format!("无法写入导出文件：{}", destination.display()))?;
+    Ok(())
+}
+
 fn safe_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment.len() <= 80
@@ -263,8 +317,8 @@ pub fn install_pack_with_policy(
         }
         let limit = match relative.extension().and_then(|s| s.to_str()) {
             Some("json" | "txt" | "md") => MAX_TEXT,
-            Some("jpg" | "jpeg") => MAX_ENTRY,
-            _ => bail!("ZIP 只接受 JSON、TXT、MD 和 JPEG 文件：{name}"),
+            Some("jpg" | "jpeg" | "ogg") => MAX_ENTRY,
+            _ => bail!("ZIP 只接受 JSON、TXT、MD、JPEG 和 OGG 文件：{name}"),
         }
         .min(MAX_TOTAL - total);
         let declared = entry.size();
@@ -290,6 +344,10 @@ pub fn install_pack_with_policy(
         let path = deck.asset_path(&image.path)?;
         crate::decks::decode_deck_image(&path)
             .with_context(|| format!("图片无法读取：{}", image.path.display()))?;
+    }
+    for audio in deck.items.iter().filter_map(|item| item.audio.as_ref()) {
+        deck.asset_path(Path::new(audio))
+            .with_context(|| format!("发音文件无法读取：{audio}"))?;
     }
     let target = packs_dir.join(&deck.id);
     let installed_exists = target.try_exists()?;
